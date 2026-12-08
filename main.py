@@ -14,7 +14,6 @@ from pydantic import BaseModel, Field
 DB_PATH = os.getenv("AETHER_DB_PATH", "aether_core.db")
 REGISTRY_PATH = Path(os.getenv("AETHER_CARDS_REGISTRY", "cards_registry.json"))
 MAX_DAILY_TRAINS = int(os.getenv("AETHER_MAX_DAILY_TRAINS", "3"))
-# In sviluppo/test metti AETHER_SDM_STRICT=0; in produzione metti AETHER_SDM_STRICT=1
 SDM_STRICT_VERIFY = os.getenv("AETHER_SDM_STRICT", "0").strip() in ("1", "true", "yes")
 SDM_FALLBACK_SECRET = os.getenv("AETHER_SDM_SECRET", "change-me-in-env").encode("utf-8")
 
@@ -128,7 +127,6 @@ def normalize_daily_trains(card: dict) -> dict:
 
 
 def verify_sdm_if_present(card: dict, counter_hex: str | None, cmac_hex: str | None) -> tuple[bool, int | None]:
-    # Se non arrivano c e m, lascia passare (es. apertura manuale senza tap SDM)
     if not counter_hex and not cmac_hex:
         return True, None
 
@@ -146,8 +144,9 @@ def verify_sdm_if_present(card: dict, counter_hex: str | None, cmac_hex: str | N
         return False, None
 
     last_counter = int(card.get("last_counter") or 0)
-    # Blocca il riutilizzo di un contatore già usato o inferiore
-    if counter_val <= last_counter:
+    # Se è esattamente lo stesso contatore appena aperto nella stessa sessione browser non blocchiamo,
+    # blocchiamo solo un contatore STRETTAMENTE inferiore (replay vecchio)
+    if counter_val < last_counter:
         return False, counter_val
 
     if SDM_STRICT_VERIFY:
@@ -188,7 +187,15 @@ def get_or_create_card(conn, card_id: str, default_hero_id: str = "roxy") -> dic
     clean_card = card_id.strip().upper()
     row = conn.execute("SELECT * FROM cards WHERE card_id = ?", (clean_card,)).fetchone()
     if row:
-        return normalize_daily_trains(dict(row))
+        card = normalize_daily_trains(dict(row))
+        # Persisti eventuale reset giornaliero se è cambiato giorno
+        if row["last_train_date"] != card["last_train_date"]:
+            conn.execute(
+                "UPDATE cards SET daily_trains = 0, last_train_date = ? WHERE card_id = ?",
+                (card["last_train_date"], clean_card),
+            )
+            conn.commit()
+        return card
 
     reg = load_card_registry()
     reg_entry = reg.get(clean_card, {}) if isinstance(reg.get(clean_card), dict) else {}
@@ -237,7 +244,7 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="Aether-Core API", version="1.5.0", lifespan=lifespan)
+app = FastAPI(title="Aether-Core API", version="1.6.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -286,7 +293,7 @@ class SpendPointRequest(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "sdmStrictVerify": SDM_STRICT_VERIFY}
+    return {"status": "ok", "sdmStrictVerify": SDM_STRICT_VERIFY, "maxDailyTrains": MAX_DAILY_TRAINS}
 
 
 @app.post("/api/rooms")
@@ -428,7 +435,7 @@ def read_card(card_id: str, heroId: str = "roxy", c: str | None = None, m: str |
         if not ok_sdm:
             raise HTTPException(status_code=403, detail="Scansione NFC non valida o link già riutilizzato")
 
-        if new_counter is not None:
+        if new_counter is not None and new_counter > int(card.get("last_counter") or 0):
             card["last_counter"] = new_counter
             card["updated_at"] = now
             conn.execute(
@@ -465,7 +472,7 @@ def train_card(card_id: str, payload: TrainRequest):
 
         card["daily_trains"] = int(card["daily_trains"]) + 1
         card["last_train_date"] = today_utc_str()
-        if new_counter is not None:
+        if new_counter is not None and new_counter > int(card.get("last_counter") or 0):
             card["last_counter"] = new_counter
 
         card, leveled_up = apply_xp(card, payload.xpGain)
@@ -513,4 +520,6 @@ def spend_card_point(card_id: str, payload: SpendPointRequest):
             card,
         )
         conn.commit()
+    card["max_daily_trains"] = MAX_DAILY_TRAINS
+    card["remaining_trains"] = max(0, MAX_DAILY_TRAINS - int(card["daily_trains"]))
     return {"ok": True, "card": card}
