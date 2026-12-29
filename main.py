@@ -1,4 +1,4 @@
-"""Aether-Core API 1.8.0 (fase 2: energia, nutrizione e manutenzione).
+"""Aether-Core API 1.9.0 (cibi delle fazioni e dono giornaliero).
 
 Destinazione: Render.
 
@@ -27,11 +27,12 @@ from pathlib import Path
 from cryptography.hazmat.primitives.ciphers.algorithms import AES
 from cryptography.hazmat.primitives.cmac import CMAC
 from fastapi import Body, FastAPI, Header, HTTPException, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-API_VERSION = "1.8.0"
+API_VERSION = "1.9.0"
 DB_PATH = os.getenv("AETHER_DB_PATH", "aether_core.db")
 REGISTRY_PATH = Path(os.getenv("AETHER_CARDS_REGISTRY", "cards_registry.json"))
 MAX_DAILY_TRAINS = int(os.getenv("AETHER_MAX_DAILY_TRAINS", "3"))
@@ -46,28 +47,42 @@ MAX_BODY_BYTES = 16 * 1024     # nessuna richiesta del gioco si avvicina a quest
 MAX_ROOMS_IN_MEMORY = 500      # oltre, si dimentica la stanza più vecchia
 CARD_ID_PATTERN = r"[A-Z0-9-]{10,40}"
 
-# Regole di gioco della fase 2: numeri iniziali, da tarare con i primi giocatori.
+# Regole della cura: numeri iniziali, da tarare con i primi giocatori.
 STATS = ("forza", "velocita", "strategia")
 MAX_STAT = 20
 MAX_ENERGY = 100
 START_ENERGY = 70
 ENERGY_POINT_SECONDS = 20 * 60  # un punto ogni 20 minuti = 3 punti l'ora
 CHARGED_FROM = 60               # da questa energia in su l'eroe è Carico
-MAX_DAILY_FEEDS = 2
-FEED_GAP = timedelta(hours=4)
-FEED_ENERGY = 35
-FEED_XP = 10
-BOOST_AMOUNT = 2
-BOOST_DUELS = 1
+HUNGRY_BELOW = 25               # sotto questa energia è Affamato
 MAINTENANCE_ENERGY = 20
-MAINTENANCE_XP = 10
-# Cambiano nome e grafica, non la forza: nessuna fazione è avvantaggiata.
-FACTION_ITEMS = {
-    "VOLT-TECH": "Nucleo di Plasma",
-    "MAGMA-CORE": "Cristallo di Magma",
-    "BIO-WILD": "Linfa Pura",
-    "CYBER-FROST": "Frammento Criogenico",
+
+# La cura non dà XP né statistiche: serve a tenere alti energia e umore.
+# I quattro cibi valgono uguale in ogni fazione, cambiano solo nome e icona: nessuna è avvantaggiata.
+FOOD_ENERGY = {"comune": 15, "buono": 25, "raro": 40, "speciale": 70}
+FACTION_FOODS = {
+    "VOLT-TECH": {
+        "comune": ("Pila Croccante", "🔋"), "buono": ("Succo di Fulmine", "🧃"),
+        "raro": ("Nucleo di Plasma", "🔮"), "speciale": ("Tempesta in Barattolo", "🌩️"),
+    },
+    "MAGMA-CORE": {
+        "comune": ("Carboncino Croccante", "🍘"), "buono": ("Zuppa di Lava", "🍲"),
+        "raro": ("Cristallo di Magma", "🔶"), "speciale": ("Cuore di Vulcano", "🌋"),
+    },
+    "BIO-WILD": {
+        "comune": ("Bacca Luminosa", "🫐"), "buono": ("Nettare di Fiore", "🌺"),
+        "raro": ("Linfa Pura", "🍯"), "speciale": ("Frutto Antico", "🥭"),
+    },
+    "CYBER-FROST": {
+        "comune": ("Cubetto di Brina", "🧊"), "buono": ("Granita Polare", "🍧"),
+        "raro": ("Frammento Criogenico", "💎"), "speciale": ("Stella di Ghiaccio", "🌟"),
+    },
 }
+MAX_FOOD = 20                   # scorta massima per ogni cibo
+GIFT_COMMON = 2                 # cibi comuni in ogni dono giornaliero
+# Il cibo in più cresce con i giorni di fila; dopo il settimo si ricomincia. Niente premi a caso.
+GIFT_BONUS = ("buono", "buono", "raro", "buono", "buono", "raro", "speciale")
+MAX_ROOM_NESTING = 5            # lo stato di una stanza è quasi piatto
 
 log = logging.getLogger("uvicorn.error")
 
@@ -398,7 +413,7 @@ def init_db():
         # Impronta della chiave con cui è stato verificato verified_counter.
         if "key_tag" not in c_cols:
             conn.execute("ALTER TABLE cards ADD COLUMN key_tag TEXT NOT NULL DEFAULT ''")
-        # Fase 2. daily_duels e la spesa del boost servono dalla fase 4.
+        # Fase 2. daily_duels serve dalla fase 4; dalla 1.9.0 le colonne temp_boost_* non si usano più.
         for name, definition in (
             ("energy", f"INTEGER NOT NULL DEFAULT {START_ENERGY}"),
             ("energy_at", "TEXT NOT NULL DEFAULT ''"),
@@ -409,9 +424,21 @@ def init_db():
             ("maintained_date", "TEXT NOT NULL DEFAULT ''"),
             ("temp_boost_stat", "TEXT NOT NULL DEFAULT ''"),
             ("temp_boost_duels", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_gift_date", "TEXT NOT NULL DEFAULT ''"),
+            ("gift_streak", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if name not in c_cols:
                 conn.execute(f"ALTER TABLE cards ADD COLUMN {name} {definition}")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS card_foods (
+                card_id TEXT NOT NULL,
+                food TEXT NOT NULL,
+                qty INTEGER NOT NULL,
+                PRIMARY KEY (card_id, food)
+            )
+            """
+        )
 
 
 def warn_unverified_cards():
@@ -468,38 +495,44 @@ def mood_of(card: dict) -> str:
     """L'umore non si salva: si calcola, così non può andare fuori sincrono."""
     if is_tired(card):
         return "Affaticato"
-    return "Carico" if energy_now(card)[0] >= CHARGED_FROM else "In Attesa"
+    energy = energy_now(card)[0]
+    if energy < HUNGRY_BELOW:
+        return "Affamato"
+    return "Carico" if energy >= CHARGED_FROM else "In Attesa"
 
 
 def next_reset() -> datetime:
     return now_utc().replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
 
 
-def next_feed_at(card: dict) -> datetime | None:
-    """Quando si potrà alimentare di nuovo, oppure None se si può già."""
-    times = []
-    if card["last_fed_at"]:
-        times.append(datetime.fromisoformat(card["last_fed_at"]) + FEED_GAP)
-    if card["daily_feeds"] >= MAX_DAILY_FEEDS:
-        times.append(next_reset())
-    latest = max(times, default=None)
-    return latest if latest and latest > now_utc() else None
+def gift_day(card: dict) -> int:
+    """Giorno di fila (1, 2, 3...) del dono di oggi. Saltare un giorno fa ripartire da 1."""
+    if card["last_gift_date"] == today_utc_str():
+        return card["gift_streak"]
+    yesterday = (now_utc() - timedelta(days=1)).strftime("%Y-%m-%d")
+    return card["gift_streak"] + 1 if card["last_gift_date"] == yesterday else 1
+
+
+def gift_foods(day: int) -> dict[str, int]:
+    return {"comune": GIFT_COMMON, GIFT_BONUS[(day - 1) % len(GIFT_BONUS)]: 1}
+
+
+def food_info(card: dict, food: str) -> dict:
+    name, icon = FACTION_FOODS[BASE_ROSTER[card["hero_id"]]["faction"]][food]
+    return {"id": food, "name": name, "icon": icon, "energy": FOOD_ENERGY[food]}
 
 
 def care_view(card: dict) -> dict:
-    boost = None
-    if card["temp_boost_duels"] > 0:
-        boost = {"stat": card["temp_boost_stat"], "amount": BOOST_AMOUNT, "duels": card["temp_boost_duels"]}
+    energy = energy_now(card)[0]
     return {
-        "energy": energy_now(card)[0],
+        "energy": energy,
         "max_energy": MAX_ENERGY,
         "mood": mood_of(card),
-        "item": FACTION_ITEMS[BASE_ROSTER[card["hero_id"]]["faction"]],
-        "daily_feeds": card["daily_feeds"],
-        "max_daily_feeds": MAX_DAILY_FEEDS,
-        "can_feed": next_feed_at(card) is None,
+        "foods": [{**food_info(card, food), "qty": card["foods"].get(food, 0)} for food in FOOD_ENERGY],
+        "can_feed": energy < MAX_ENERGY and any(card["foods"].values()),
+        "can_claim_gift": card["last_gift_date"] != today_utc_str(),
+        "gift_day": gift_day(card),
         "can_maintain": is_tired(card),
-        "boost": boost,
         "next_reset_at": next_reset().isoformat(),
     }
 
@@ -516,15 +549,24 @@ def save_care(conn, card: dict) -> None:
     conn.execute(
         """
         UPDATE cards
-        SET level = :level, xp = :xp, max_xp = :max_xp, avail_points = :avail_points,
-            energy = :energy, energy_at = :energy_at, last_fed_at = :last_fed_at,
+        SET energy = :energy, energy_at = :energy_at, last_fed_at = :last_fed_at,
             daily_feeds = :daily_feeds, daily_duels = :daily_duels,
             last_care_date = :last_care_date, maintained_date = :maintained_date,
-            temp_boost_stat = :temp_boost_stat, temp_boost_duels = :temp_boost_duels,
+            last_gift_date = :last_gift_date, gift_streak = :gift_streak,
             updated_at = :updated_at
         WHERE card_id = :card_id
         """,
         card,
+    )
+
+
+def save_food(conn, card: dict, food: str) -> None:
+    conn.execute(
+        """
+        INSERT INTO card_foods (card_id, food, qty) VALUES (?, ?, ?)
+        ON CONFLICT(card_id, food) DO UPDATE SET qty = excluded.qty
+        """,
+        (card["card_id"], food, card["foods"][food]),
     )
 
 
@@ -578,6 +620,8 @@ def new_card_record(entry: dict) -> dict:
         "maintained_date": "",
         "temp_boost_stat": "",
         "temp_boost_duels": 0,
+        "last_gift_date": "",
+        "gift_streak": 0,
     }
 
 
@@ -586,6 +630,8 @@ def fetch_card(conn, entry: dict) -> dict:
     row = conn.execute("SELECT * FROM cards WHERE card_id = ?", (entry["card_id"],)).fetchone()
     card = normalize_daily_counters(dict(row)) if row else new_card_record(entry)
     card["hero_id"] = entry["hero_id"]  # l'eroe lo decide il registro, non il browser
+    foods = conn.execute("SELECT food, qty FROM card_foods WHERE card_id = ?", (entry["card_id"],)).fetchall()
+    card["foods"] = {f["food"]: f["qty"] for f in foods if f["food"] in FOOD_ENERGY}
     return card
 
 
@@ -613,15 +659,13 @@ def card_view(card: dict, authenticated: bool) -> dict:
     hidden = {
         "last_scan_at", "last_train_at", "key_tag", "verified_counter", "last_counter",
         "energy_at", "last_fed_at", "daily_duels", "last_care_date", "maintained_date",
-        "temp_boost_stat", "temp_boost_duels",
+        "temp_boost_stat", "temp_boost_duels", "daily_feeds", "last_gift_date", "gift_streak",
     }
     if not authenticated:
         hidden.add("updated_at")
     view = {k: v for k, v in card.items() if k not in hidden}
     if authenticated:
         view["last_counter"] = card["verified_counter"]
-        feed_time = next_feed_at(card)
-        view["next_feed_at"] = feed_time.isoformat() if feed_time else None
     view.update(care_view(card))
     view["max_daily_trains"] = MAX_DAILY_TRAINS
     view["remaining_trains"] = max(0, MAX_DAILY_TRAINS - int(card["daily_trains"]))
@@ -691,6 +735,12 @@ app.add_middleware(
 )
 
 
+@app.exception_handler(RequestValidationError)
+async def invalid_request(request, exc):
+    """Risposta fissa: quella di FastAPI ricopia i valori ricevuti e con NaN va in errore."""
+    return JSONResponse({"detail": "Richiesta non valida"}, status_code=422)
+
+
 class RoomCreate(BaseModel):
     code: str = Field(..., min_length=3, max_length=16)
     heroId: str = Field(..., min_length=2, max_length=40)
@@ -715,7 +765,7 @@ class SpendPointRequest(BaseModel):
 
 
 class FeedRequest(BaseModel):
-    stat: str
+    food: str
 
 
 @app.get("/health")
@@ -743,6 +793,25 @@ def clean_room_card(value) -> str | None:
     if not isinstance(value, str) or not re.fullmatch(r"[A-Z0-9_-]{1,40}", value.strip().upper()):
         raise HTTPException(status_code=422, detail="Carta non valida")
     return value.strip().upper()
+
+
+def nested_deeper_than(value, limit: int) -> bool:
+    if not isinstance(value, (dict, list)):
+        return False
+    if limit == 0:
+        return True
+    items = value.values() if isinstance(value, dict) else value
+    return any(nested_deeper_than(item, limit - 1) for item in items)
+
+
+def room_state_size(state: dict) -> int:
+    """Dimensione dello stato. Rifiuta ciò che poi non si potrebbe rispedire ai giocatori."""
+    try:
+        if nested_deeper_than(state, MAX_ROOM_NESTING):
+            raise ValueError
+        return len(json.dumps(state, allow_nan=False, ensure_ascii=False).encode("utf-8"))
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Stato della stanza non valido") from None
 
 
 def remember_room(store: dict, code: str, value: dict) -> None:
@@ -816,7 +885,7 @@ def set_room_state(code: str, payload: dict = Body(...)):
     now = now_utc().isoformat()
     existing = ROOM_STATES.get(clean_code, {})
     merged = {**existing, **payload, "code": clean_code, "updatedAt": payload.get("updatedAt") or now}
-    if len(json.dumps(merged)) > MAX_BODY_BYTES:
+    if room_state_size(merged) > MAX_BODY_BYTES:
         raise HTTPException(status_code=413, detail="Stanza troppo grande")
 
     p1_id = clean_room_hero(merged.get("p1Id") or "roxy")
@@ -1005,36 +1074,59 @@ def spend_card_point(card_id: str, payload: SpendPointRequest, authorization: st
     return {"ok": True, "card": card_view(card, authenticated=True)}
 
 
+@app.post("/api/cards/{card_id}/gift")
+def claim_gift(card_id: str, authorization: str | None = Header(default=None)):
+    """Dono di cibo, una volta al giorno. Serve la carta: guardare la scheda non basta."""
+    entry = require_registered(card_id)
+    session = read_session(authorization)
+
+    with get_conn(write=True) as conn:
+        card = open_card(conn, entry, session)
+        if card["last_gift_date"] == today_utc_str():
+            raise HTTPException(status_code=429, detail="Dono di oggi già ritirato")
+
+        day = gift_day(card)
+        gift = gift_foods(day)
+        for food, qty in gift.items():
+            card["foods"][food] = min(MAX_FOOD, card["foods"].get(food, 0) + qty)
+            save_food(conn, card, food)
+        card["gift_streak"] = day
+        card["last_gift_date"] = today_utc_str()
+        save_care(conn, card)
+
+    return {
+        "ok": True,
+        "gift": [{**food_info(card, food), "qty": qty} for food, qty in gift.items()],
+        "card": card_view(card, authenticated=True),
+    }
+
+
 @app.post("/api/cards/{card_id}/feed")
 def feed_card(card_id: str, payload: FeedRequest, authorization: str | None = Header(default=None)):
-    """Alimenta l'eroe: energia, XP e un boost alla statistica scelta. Un boost nuovo sostituisce il precedente."""
+    """Dà all'eroe un cibo della dispensa: ricarica l'energia, senza XP né statistiche."""
     entry = require_registered(card_id)
     session = read_session(authorization)
     if session is None:
         raise tap_required()
-    stat = clean_stat(payload.stat)
+    food = payload.food.strip().lower()
+    if food not in FOOD_ENERGY:
+        raise HTTPException(status_code=400, detail="Cibo non valido")
 
     with get_conn(write=True) as conn:
         card = open_card(conn, entry, session)
-        if card["daily_feeds"] >= MAX_DAILY_FEEDS:
-            raise HTTPException(
-                status_code=429, detail=f"Limite giornaliero raggiunto: massimo {MAX_DAILY_FEEDS} ricariche al giorno"
-            )
-        if next_feed_at(card):
-            raise HTTPException(
-                status_code=429,
-                detail=f"Ricarica troppo ravvicinata: servono {FEED_GAP.seconds // 3600} ore tra una ricarica e l'altra",
-            )
+        if card["foods"].get(food, 0) <= 0:
+            raise HTTPException(status_code=409, detail="Questo cibo è finito")
+        if energy_now(card)[0] >= MAX_ENERGY:
+            raise HTTPException(status_code=409, detail="Il campione è già sazio: il cibo resta in dispensa")
 
-        add_energy(card, FEED_ENERGY)
-        card, leveled_up = apply_xp(card, FEED_XP)
+        add_energy(card, FOOD_ENERGY[food])
+        card["foods"][food] -= 1
+        save_food(conn, card, food)
         card["daily_feeds"] += 1
         card["last_fed_at"] = now_utc().isoformat()
-        card["temp_boost_stat"] = stat
-        card["temp_boost_duels"] = BOOST_DUELS
         save_care(conn, card)
 
-    return {"ok": True, "xpGained": FEED_XP, "leveledUp": leveled_up, "card": card_view(card, authenticated=True)}
+    return {"ok": True, "card": card_view(card, authenticated=True)}
 
 
 @app.post("/api/cards/{card_id}/maintenance")
@@ -1053,13 +1145,7 @@ def maintain_card(card_id: str, authorization: str | None = Header(default=None)
             )
 
         add_energy(card, MAINTENANCE_ENERGY)
-        card, leveled_up = apply_xp(card, MAINTENANCE_XP)
         card["maintained_date"] = today_utc_str()
         save_care(conn, card)
 
-    return {
-        "ok": True,
-        "xpGained": MAINTENANCE_XP,
-        "leveledUp": leveled_up,
-        "card": card_view(card, authenticated=True),
-    }
+    return {"ok": True, "card": card_view(card, authenticated=True)}
