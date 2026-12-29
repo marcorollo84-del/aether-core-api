@@ -1,4 +1,4 @@
-"""Aether-Core API 1.7.0 (fase 1: carte autentiche).
+"""Aether-Core API 1.8.0 (fase 2: energia, nutrizione e manutenzione).
 
 Destinazione: Render.
 
@@ -21,7 +21,7 @@ import os
 import re
 import sqlite3
 from contextlib import asynccontextmanager, contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from cryptography.hazmat.primitives.ciphers.algorithms import AES
@@ -31,7 +31,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-API_VERSION = "1.7.0"
+API_VERSION = "1.8.0"
 DB_PATH = os.getenv("AETHER_DB_PATH", "aether_core.db")
 REGISTRY_PATH = Path(os.getenv("AETHER_CARDS_REGISTRY", "cards_registry.json"))
 MAX_DAILY_TRAINS = int(os.getenv("AETHER_MAX_DAILY_TRAINS", "3"))
@@ -45,6 +45,29 @@ MIN_SECRET_LENGTH = 32
 MAX_BODY_BYTES = 16 * 1024     # nessuna richiesta del gioco si avvicina a questa misura
 MAX_ROOMS_IN_MEMORY = 500      # oltre, si dimentica la stanza più vecchia
 CARD_ID_PATTERN = r"[A-Z0-9-]{10,40}"
+
+# Regole di gioco della fase 2: numeri iniziali, da tarare con i primi giocatori.
+STATS = ("forza", "velocita", "strategia")
+MAX_STAT = 20
+MAX_ENERGY = 100
+START_ENERGY = 70
+ENERGY_POINT_SECONDS = 20 * 60  # un punto ogni 20 minuti = 3 punti l'ora
+CHARGED_FROM = 60               # da questa energia in su l'eroe è Carico
+MAX_DAILY_FEEDS = 2
+FEED_GAP = timedelta(hours=4)
+FEED_ENERGY = 35
+FEED_XP = 10
+BOOST_AMOUNT = 2
+BOOST_DUELS = 1
+MAINTENANCE_ENERGY = 20
+MAINTENANCE_XP = 10
+# Cambiano nome e grafica, non la forza: nessuna fazione è avvantaggiata.
+FACTION_ITEMS = {
+    "VOLT-TECH": "Nucleo di Plasma",
+    "MAGMA-CORE": "Cristallo di Magma",
+    "BIO-WILD": "Linfa Pura",
+    "CYBER-FROST": "Frammento Criogenico",
+}
 
 log = logging.getLogger("uvicorn.error")
 
@@ -375,6 +398,20 @@ def init_db():
         # Impronta della chiave con cui è stato verificato verified_counter.
         if "key_tag" not in c_cols:
             conn.execute("ALTER TABLE cards ADD COLUMN key_tag TEXT NOT NULL DEFAULT ''")
+        # Fase 2. daily_duels e la spesa del boost servono dalla fase 4.
+        for name, definition in (
+            ("energy", f"INTEGER NOT NULL DEFAULT {START_ENERGY}"),
+            ("energy_at", "TEXT NOT NULL DEFAULT ''"),
+            ("last_fed_at", "TEXT NOT NULL DEFAULT ''"),
+            ("daily_feeds", "INTEGER NOT NULL DEFAULT 0"),
+            ("daily_duels", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_care_date", "TEXT NOT NULL DEFAULT ''"),
+            ("maintained_date", "TEXT NOT NULL DEFAULT ''"),
+            ("temp_boost_stat", "TEXT NOT NULL DEFAULT ''"),
+            ("temp_boost_duels", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if name not in c_cols:
+                conn.execute(f"ALTER TABLE cards ADD COLUMN {name} {definition}")
 
 
 def warn_unverified_cards():
@@ -387,12 +424,108 @@ def warn_unverified_cards():
         log.warning("Carte con progressi creati prima dei controlli NFC, da verificare: %s", ", ".join(old))
 
 
-def normalize_daily_trains(card: dict) -> dict:
+def normalize_daily_counters(card: dict) -> dict:
+    """A mezzanotte UTC ripartono i contatori del giorno. Energia e boost non si toccano."""
     today = today_utc_str()
-    if card.get("last_train_date") != today:
+    if card["last_train_date"] != today:
         card["daily_trains"] = 0
         card["last_train_date"] = today
+    if card["last_care_date"] != today:
+        card["daily_feeds"] = 0
+        card["daily_duels"] = 0
+        card["last_care_date"] = today
     return card
+
+
+# ---------------------------------------------------------------------------
+# Energia, umore e cura dell'eroe
+# ---------------------------------------------------------------------------
+
+def energy_now(card: dict) -> tuple[int, str]:
+    """Energia attuale e momento a cui si riferisce, calcolati senza scrivere.
+
+    Il momento avanza solo dei punti già scalati: i minuti in più restano contati e
+    alimentare spesso non rallenta il consumo."""
+    now = now_utc()
+    if not card["energy_at"]:
+        return card["energy"], now.isoformat()
+    since = datetime.fromisoformat(card["energy_at"])
+    lost = max(0, int((now - since).total_seconds() // ENERGY_POINT_SECONDS))
+    return max(0, card["energy"] - lost), (since + timedelta(seconds=lost * ENERGY_POINT_SECONDS)).isoformat()
+
+
+def add_energy(card: dict, amount: int) -> None:
+    energy, energy_at = energy_now(card)
+    card["energy"] = min(MAX_ENERGY, energy + amount)
+    card["energy_at"] = energy_at
+
+
+def is_tired(card: dict) -> bool:
+    return card["daily_trains"] >= MAX_DAILY_TRAINS and card["maintained_date"] != today_utc_str()
+
+
+def mood_of(card: dict) -> str:
+    """L'umore non si salva: si calcola, così non può andare fuori sincrono."""
+    if is_tired(card):
+        return "Affaticato"
+    return "Carico" if energy_now(card)[0] >= CHARGED_FROM else "In Attesa"
+
+
+def next_reset() -> datetime:
+    return now_utc().replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+
+
+def next_feed_at(card: dict) -> datetime | None:
+    """Quando si potrà alimentare di nuovo, oppure None se si può già."""
+    times = []
+    if card["last_fed_at"]:
+        times.append(datetime.fromisoformat(card["last_fed_at"]) + FEED_GAP)
+    if card["daily_feeds"] >= MAX_DAILY_FEEDS:
+        times.append(next_reset())
+    latest = max(times, default=None)
+    return latest if latest and latest > now_utc() else None
+
+
+def care_view(card: dict) -> dict:
+    boost = None
+    if card["temp_boost_duels"] > 0:
+        boost = {"stat": card["temp_boost_stat"], "amount": BOOST_AMOUNT, "duels": card["temp_boost_duels"]}
+    return {
+        "energy": energy_now(card)[0],
+        "max_energy": MAX_ENERGY,
+        "mood": mood_of(card),
+        "item": FACTION_ITEMS[BASE_ROSTER[card["hero_id"]]["faction"]],
+        "daily_feeds": card["daily_feeds"],
+        "max_daily_feeds": MAX_DAILY_FEEDS,
+        "can_feed": next_feed_at(card) is None,
+        "can_maintain": is_tired(card),
+        "boost": boost,
+        "next_reset_at": next_reset().isoformat(),
+    }
+
+
+def clean_stat(value: str) -> str:
+    stat = value.strip().lower()
+    if stat not in STATS:
+        raise HTTPException(status_code=400, detail="Statistica non valida")
+    return stat
+
+
+def save_care(conn, card: dict) -> None:
+    card["updated_at"] = now_utc().isoformat()
+    conn.execute(
+        """
+        UPDATE cards
+        SET level = :level, xp = :xp, max_xp = :max_xp, avail_points = :avail_points,
+            energy = :energy, energy_at = :energy_at, last_fed_at = :last_fed_at,
+            daily_feeds = :daily_feeds, daily_duels = :daily_duels,
+            last_care_date = :last_care_date, maintained_date = :maintained_date,
+            temp_boost_stat = :temp_boost_stat, temp_boost_duels = :temp_boost_duels,
+            updated_at = :updated_at
+        WHERE card_id = :card_id
+        """,
+        card,
+    )
 
 
 def apply_xp(row_dict: dict, gained_xp: int) -> tuple[dict, bool]:
@@ -436,13 +569,22 @@ def new_card_record(entry: dict) -> dict:
         "last_train_at": "",
         "verified_counter": 0,
         "key_tag": "",
+        "energy": START_ENERGY,
+        "energy_at": "",
+        "last_fed_at": "",
+        "daily_feeds": 0,
+        "daily_duels": 0,
+        "last_care_date": today_utc_str(),
+        "maintained_date": "",
+        "temp_boost_stat": "",
+        "temp_boost_duels": 0,
     }
 
 
 def fetch_card(conn, entry: dict) -> dict:
     """Legge la carta senza scrivere. Una carta registrata mai scansionata ha i valori iniziali."""
     row = conn.execute("SELECT * FROM cards WHERE card_id = ?", (entry["card_id"],)).fetchone()
-    card = normalize_daily_trains(dict(row)) if row else new_card_record(entry)
+    card = normalize_daily_counters(dict(row)) if row else new_card_record(entry)
     card["hero_id"] = entry["hero_id"]  # l'eroe lo decide il registro, non il browser
     return card
 
@@ -468,12 +610,19 @@ def ensure_card(conn, entry: dict) -> dict:
 
 
 def card_view(card: dict, authenticated: bool) -> dict:
-    hidden = {"last_scan_at", "last_train_at", "key_tag", "verified_counter", "last_counter"}
+    hidden = {
+        "last_scan_at", "last_train_at", "key_tag", "verified_counter", "last_counter",
+        "energy_at", "last_fed_at", "daily_duels", "last_care_date", "maintained_date",
+        "temp_boost_stat", "temp_boost_duels",
+    }
     if not authenticated:
         hidden.add("updated_at")
     view = {k: v for k, v in card.items() if k not in hidden}
     if authenticated:
         view["last_counter"] = card["verified_counter"]
+        feed_time = next_feed_at(card)
+        view["next_feed_at"] = feed_time.isoformat() if feed_time else None
+    view.update(care_view(card))
     view["max_daily_trains"] = MAX_DAILY_TRAINS
     view["remaining_trains"] = max(0, MAX_DAILY_TRAINS - int(card["daily_trains"]))
     view["authenticated"] = authenticated
@@ -562,6 +711,10 @@ class DuelResult(BaseModel):
 
 
 class SpendPointRequest(BaseModel):
+    stat: str
+
+
+class FeedRequest(BaseModel):
     stat: str
 
 
@@ -741,15 +894,17 @@ def read_card(
     now = now_utc().isoformat()
     with get_conn(write=True) as conn:
         card = ensure_card(conn, entry)
+        # L'energia comincia a calare dal primo scan (energy_at vuoto vale "adesso").
         # Il contatore salvato vale solo per la chiave attuale. Non valgono quelli di prima della
         # fase 1, mai verificati, né quelli di una carta poi riprogrammata con una chiave nuova.
         updated = conn.execute(
             """
             UPDATE cards
-            SET verified_counter = ?, last_counter = ?, last_scan_at = ?, key_tag = ?, updated_at = ?
+            SET verified_counter = ?, last_counter = ?, last_scan_at = ?, key_tag = ?, updated_at = ?,
+                energy_at = CASE WHEN energy_at = '' THEN ? ELSE energy_at END
             WHERE card_id = ? AND (verified_counter < ? OR key_tag != ?)
             """,
-            (counter, counter, now, tag, now, entry["card_id"], counter, tag),
+            (counter, counter, now, tag, now, now, entry["card_id"], counter, tag),
         ).rowcount
         if updated:
             card["verified_counter"] = counter
@@ -822,16 +977,19 @@ def spend_card_point(card_id: str, payload: SpendPointRequest, authorization: st
     session = read_session(authorization)
     if session is None:
         raise tap_required()
-    stat = payload.stat.strip().lower()
-    if stat not in ("forza", "velocita", "strategia"):
-        raise HTTPException(status_code=400, detail="Statistica non valida")
+    stat = clean_stat(payload.stat)
 
     with get_conn(write=True) as conn:
         card = open_card(conn, entry, session)
         if card["avail_points"] <= 0:
             raise HTTPException(status_code=400, detail="Nessun punto abilità disponibile")
 
-        card[stat] = min(20, card[stat] + 1)
+        if card[stat] >= MAX_STAT:
+            raise HTTPException(
+                status_code=400, detail=f"Statistica già al massimo ({MAX_STAT}): il punto resta disponibile"
+            )
+
+        card[stat] += 1
         card["avail_points"] -= 1
         card["updated_at"] = now_utc().isoformat()
         conn.execute(
@@ -845,3 +1003,63 @@ def spend_card_point(card_id: str, payload: SpendPointRequest, authorization: st
         )
 
     return {"ok": True, "card": card_view(card, authenticated=True)}
+
+
+@app.post("/api/cards/{card_id}/feed")
+def feed_card(card_id: str, payload: FeedRequest, authorization: str | None = Header(default=None)):
+    """Alimenta l'eroe: energia, XP e un boost alla statistica scelta. Un boost nuovo sostituisce il precedente."""
+    entry = require_registered(card_id)
+    session = read_session(authorization)
+    if session is None:
+        raise tap_required()
+    stat = clean_stat(payload.stat)
+
+    with get_conn(write=True) as conn:
+        card = open_card(conn, entry, session)
+        if card["daily_feeds"] >= MAX_DAILY_FEEDS:
+            raise HTTPException(
+                status_code=429, detail=f"Limite giornaliero raggiunto: massimo {MAX_DAILY_FEEDS} ricariche al giorno"
+            )
+        if next_feed_at(card):
+            raise HTTPException(
+                status_code=429,
+                detail=f"Ricarica troppo ravvicinata: servono {FEED_GAP.seconds // 3600} ore tra una ricarica e l'altra",
+            )
+
+        add_energy(card, FEED_ENERGY)
+        card, leveled_up = apply_xp(card, FEED_XP)
+        card["daily_feeds"] += 1
+        card["last_fed_at"] = now_utc().isoformat()
+        card["temp_boost_stat"] = stat
+        card["temp_boost_duels"] = BOOST_DUELS
+        save_care(conn, card)
+
+    return {"ok": True, "xpGained": FEED_XP, "leveledUp": leveled_up, "card": card_view(card, authenticated=True)}
+
+
+@app.post("/api/cards/{card_id}/maintenance")
+def maintain_card(card_id: str, authorization: str | None = Header(default=None)):
+    """Una al giorno, dopo gli allenamenti. Toglie la fatica ma non concede allenamenti extra."""
+    entry = require_registered(card_id)
+    session = read_session(authorization)
+
+    with get_conn(write=True) as conn:
+        card = open_card(conn, entry, session)
+        if card["maintained_date"] == today_utc_str():
+            raise HTTPException(status_code=429, detail="Manutenzione già fatta oggi")
+        if not is_tired(card):
+            raise HTTPException(
+                status_code=409, detail=f"La manutenzione serve dopo {MAX_DAILY_TRAINS} allenamenti nello stesso giorno"
+            )
+
+        add_energy(card, MAINTENANCE_ENERGY)
+        card, leveled_up = apply_xp(card, MAINTENANCE_XP)
+        card["maintained_date"] = today_utc_str()
+        save_care(conn, card)
+
+    return {
+        "ok": True,
+        "xpGained": MAINTENANCE_XP,
+        "leveledUp": leveled_up,
+        "card": card_view(card, authenticated=True),
+    }
