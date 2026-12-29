@@ -1,4 +1,4 @@
-"""Aether-Core API 1.9.0 (cibi delle fazioni e dono giornaliero).
+"""Aether-Core API 2.0.0 (duelli decisi dal server).
 
 Destinazione: Render.
 
@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import sqlite3
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
@@ -26,13 +27,13 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives.ciphers.algorithms import AES
 from cryptography.hazmat.primitives.cmac import CMAC
-from fastapi import Body, FastAPI, Header, HTTPException, Response
+from fastapi import FastAPI, Header, HTTPException, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-API_VERSION = "1.9.0"
+API_VERSION = "2.0.0"
 DB_PATH = os.getenv("AETHER_DB_PATH", "aether_core.db")
 REGISTRY_PATH = Path(os.getenv("AETHER_CARDS_REGISTRY", "cards_registry.json"))
 MAX_DAILY_TRAINS = int(os.getenv("AETHER_MAX_DAILY_TRAINS", "3"))
@@ -44,7 +45,6 @@ SCAN_REPEAT_SECONDS = 60       # stesso scan inviato due volte: accettato solo e
 TRAIN_REPEAT_SECONDS = 20      # un minigioco dura 30 secondi: un secondo invio più rapido è un doppione
 MIN_SECRET_LENGTH = 32
 MAX_BODY_BYTES = 16 * 1024     # nessuna richiesta del gioco si avvicina a questa misura
-MAX_ROOMS_IN_MEMORY = 500      # oltre, si dimentica la stanza più vecchia
 CARD_ID_PATTERN = r"[A-Z0-9-]{10,40}"
 
 # Regole della cura: numeri iniziali, da tarare con i primi giocatori.
@@ -82,12 +82,29 @@ MAX_FOOD = 20                   # scorta massima per ogni cibo
 GIFT_COMMON = 2                 # cibi comuni in ogni dono giornaliero
 # Il cibo in più cresce con i giorni di fila; dopo il settimo si ricomincia. Niente premi a caso.
 GIFT_BONUS = ("buono", "buono", "raro", "buono", "buono", "raro", "speciale")
-MAX_ROOM_NESTING = 5            # lo stato di una stanza è quasi piatto
+
+# Regole del duello: numeri iniziali, da tarare con i primi giocatori.
+DUEL_HP = 90
+DUEL_ROUNDS = 3
+DUEL_MOVES = ("forza", "velocita", "strategia", "speciale")
+BEATS = {"forza": "velocita", "velocita": "strategia", "strategia": "forza"}
+EDGE_WIN, EDGE_LOSE = 1.3, 0.8                 # vantaggio e svantaggio tra le tre mosse
+MOOD_FACTOR = {"Carico": 1.1, "In Attesa": 1.0, "Affamato": 0.9, "Affaticato": 0.9}
+SPECIAL_BOOST = 1.15                            # speciale potenziata, con la soglia scritta sulla scheda
+SPECIAL_NEEDS = {
+    "sparky-bit": ("velocita", 16), "root": ("strategia", 16), "kilowatt": ("forza", 16),
+    "krag-core": ("forza", 17), "blaze": ("velocita", 15), "vulkan": ("forza", 16),
+    "hornet": ("velocita", 17), "roxy": ("strategia", 15), "barkus": ("forza", 16),
+    "cryo-spectre": ("strategia", 17), "blizzard": ("forza", 15), "shiver": ("velocita", 16),
+}
+DUEL_WAIT_SECONDS = 15 * 60     # una sfida senza avversario scade
+DUEL_MOVE_SECONDS = 75          # tempo per scegliere, animazioni del round prima comprese
+DUEL_RESULT_SECONDS = 30 * 60   # per quanto si può rileggere una sfida finita
+DUEL_XP = {"win": 40, "tie": 20, "lose": 15}
+DAILY_REWARDED_DUELS = 5        # oltre si gioca per divertimento, senza XP né cibo
+DUEL_CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # senza 0, O, 1, I che si confondono
 
 log = logging.getLogger("uvicorn.error")
-
-ROOM_DUELS: dict[str, dict] = {}
-ROOM_STATES: dict[str, dict] = {}
 
 BASE_ROSTER = {
     "sparky-bit": {"name": "SPARKY-BIT", "faction": "VOLT-TECH", "forza": 9, "velocita": 15, "strategia": 9, "level": 4, "xp": 130, "max_xp": 200, "avail_points": 2},
@@ -413,7 +430,7 @@ def init_db():
         # Impronta della chiave con cui è stato verificato verified_counter.
         if "key_tag" not in c_cols:
             conn.execute("ALTER TABLE cards ADD COLUMN key_tag TEXT NOT NULL DEFAULT ''")
-        # Fase 2. daily_duels serve dalla fase 4; dalla 1.9.0 le colonne temp_boost_* non si usano più.
+        # Fase 2. Dalla 1.9.0 le colonne temp_boost_* non si usano più.
         for name, definition in (
             ("energy", f"INTEGER NOT NULL DEFAULT {START_ENERGY}"),
             ("energy_at", "TEXT NOT NULL DEFAULT ''"),
@@ -426,6 +443,7 @@ def init_db():
             ("temp_boost_duels", "INTEGER NOT NULL DEFAULT 0"),
             ("last_gift_date", "TEXT NOT NULL DEFAULT ''"),
             ("gift_streak", "INTEGER NOT NULL DEFAULT 0"),
+            ("needs_care", "INTEGER NOT NULL DEFAULT 0"),  # fase 4: 1 dopo una sconfitta
         ):
             if name not in c_cols:
                 conn.execute(f"ALTER TABLE cards ADD COLUMN {name} {definition}")
@@ -439,6 +457,36 @@ def init_db():
             )
             """
         )
+        # Fase 4. Una riga per sfida. stato: attesa, corso, finito, annullato.
+        # fighter1/2 è la fotografia del campione all'inizio, rounds il diario dei round già decisi.
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS duels (
+                duel_id TEXT PRIMARY KEY,
+                code TEXT NOT NULL,
+                stato TEXT NOT NULL,
+                card1 TEXT NOT NULL,
+                card2 TEXT NOT NULL DEFAULT '',
+                fighter1 TEXT NOT NULL DEFAULT '',
+                fighter2 TEXT NOT NULL DEFAULT '',
+                round INTEGER NOT NULL DEFAULT 0,
+                round_at TEXT NOT NULL,
+                move1 TEXT NOT NULL DEFAULT '',
+                move2 TEXT NOT NULL DEFAULT '',
+                hp1 INTEGER NOT NULL DEFAULT 0,
+                hp2 INTEGER NOT NULL DEFAULT 0,
+                rounds TEXT NOT NULL DEFAULT '[]',
+                winner INTEGER NOT NULL DEFAULT 0,
+                reason TEXT NOT NULL DEFAULT '',
+                reward1 TEXT NOT NULL DEFAULT '',
+                reward2 TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        for column in ("card1", "card2", "code"):
+            conn.execute(f"CREATE INDEX IF NOT EXISTS duels_{column} ON duels ({column}, stato)")
 
 
 def warn_unverified_cards():
@@ -488,7 +536,14 @@ def add_energy(card: dict, amount: int) -> None:
 
 
 def is_tired(card: dict) -> bool:
-    return card["daily_trains"] >= MAX_DAILY_TRAINS and card["maintained_date"] != today_utc_str()
+    """Affaticato dopo una sconfitta o dopo tutti gli allenamenti del giorno, finché non fa manutenzione."""
+    trained_out = card["daily_trains"] >= MAX_DAILY_TRAINS and card["maintained_date"] != today_utc_str()
+    return bool(card["needs_care"]) or trained_out
+
+
+def maintenance_energy(card: dict) -> int:
+    """La vitalità si ricarica solo con la prima manutenzione del giorno: perdere apposta non conviene."""
+    return MAINTENANCE_ENERGY if card["maintained_date"] != today_utc_str() else 0
 
 
 def mood_of(card: dict) -> str:
@@ -533,6 +588,9 @@ def care_view(card: dict) -> dict:
         "can_claim_gift": card["last_gift_date"] != today_utc_str(),
         "gift_day": gift_day(card),
         "can_maintain": is_tired(card),
+        "maintenance_energy": maintenance_energy(card),
+        "after_defeat": bool(card["needs_care"]),
+        "rewarded_duels_left": max(0, DAILY_REWARDED_DUELS - card["daily_duels"]),
         "next_reset_at": next_reset().isoformat(),
     }
 
@@ -552,7 +610,7 @@ def save_care(conn, card: dict) -> None:
         SET energy = :energy, energy_at = :energy_at, last_fed_at = :last_fed_at,
             daily_feeds = :daily_feeds, daily_duels = :daily_duels,
             last_care_date = :last_care_date, maintained_date = :maintained_date,
-            last_gift_date = :last_gift_date, gift_streak = :gift_streak,
+            last_gift_date = :last_gift_date, gift_streak = :gift_streak, needs_care = :needs_care,
             updated_at = :updated_at
         WHERE card_id = :card_id
         """,
@@ -591,6 +649,24 @@ def apply_xp(row_dict: dict, gained_xp: int) -> tuple[dict, bool]:
     return row_dict, leveled_up
 
 
+def save_xp(conn, card: dict) -> None:
+    conn.execute(
+        """
+        UPDATE cards SET level = :level, xp = :xp, max_xp = :max_xp, avail_points = :avail_points
+        WHERE card_id = :card_id
+        """,
+        card,
+    )
+
+
+def add_food(conn, card: dict, food: str, qty: int) -> int:
+    """Aggiunge cibo alla dispensa e restituisce quanto ce n'è entrato."""
+    before = card["foods"].get(food, 0)
+    card["foods"][food] = max(before, min(MAX_FOOD, before + qty))
+    save_food(conn, card, food)
+    return card["foods"][food] - before
+
+
 def new_card_record(entry: dict) -> dict:
     base = BASE_ROSTER[entry["hero_id"]]
     return {
@@ -622,6 +698,7 @@ def new_card_record(entry: dict) -> dict:
         "temp_boost_duels": 0,
         "last_gift_date": "",
         "gift_streak": 0,
+        "needs_care": 0,
     }
 
 
@@ -659,7 +736,7 @@ def card_view(card: dict, authenticated: bool) -> dict:
     hidden = {
         "last_scan_at", "last_train_at", "key_tag", "verified_counter", "last_counter",
         "energy_at", "last_fed_at", "daily_duels", "last_care_date", "maintained_date",
-        "temp_boost_stat", "temp_boost_duels", "daily_feeds", "last_gift_date", "gift_streak",
+        "temp_boost_stat", "temp_boost_duels", "daily_feeds", "last_gift_date", "gift_streak", "needs_care",
     }
     if not authenticated:
         hidden.add("updated_at")
@@ -741,25 +818,6 @@ async def invalid_request(request, exc):
     return JSONResponse({"detail": "Richiesta non valida"}, status_code=422)
 
 
-class RoomCreate(BaseModel):
-    code: str = Field(..., min_length=3, max_length=16)
-    heroId: str = Field(..., min_length=2, max_length=40)
-    cardId: str | None = None
-
-
-class DuelResult(BaseModel):
-    p1: str
-    p2: str
-    p1CardId: str | None = None
-    p2CardId: str | None = None
-    p1Move: str
-    p2Move: str
-    power1: int
-    power2: int
-    winner: str
-    timestamp: str
-
-
 class SpendPointRequest(BaseModel):
     stat: str
 
@@ -768,177 +826,23 @@ class FeedRequest(BaseModel):
     food: str
 
 
+class DuelStart(BaseModel):
+    code: str | None = None  # senza codice si crea una sfida, con il codice si entra in quella di un amico
+
+
+class DuelMove(BaseModel):
+    duel_id: str
+    round: int
+    move: str
+
+
+class DuelRef(BaseModel):
+    duel_id: str
+
+
 @app.get("/health")
 def health():
     return {"status": "ok", "version": API_VERSION, "maxDailyTrains": MAX_DAILY_TRAINS}
-
-
-def clean_room_code(code: str) -> str:
-    clean = code.strip().upper()
-    if not re.fullmatch(r"[A-Z0-9_-]{3,16}", clean):
-        raise HTTPException(status_code=422, detail="Codice stanza non valido")
-    return clean
-
-
-def clean_room_hero(value) -> str:
-    hero_id = value.strip().lower() if isinstance(value, str) else ""
-    if hero_id not in BASE_ROSTER:
-        raise HTTPException(status_code=422, detail="Eroe non valido")
-    return hero_id
-
-
-def clean_room_card(value) -> str | None:
-    if value is None or value == "":
-        return None
-    if not isinstance(value, str) or not re.fullmatch(r"[A-Z0-9_-]{1,40}", value.strip().upper()):
-        raise HTTPException(status_code=422, detail="Carta non valida")
-    return value.strip().upper()
-
-
-def nested_deeper_than(value, limit: int) -> bool:
-    if not isinstance(value, (dict, list)):
-        return False
-    if limit == 0:
-        return True
-    items = value.values() if isinstance(value, dict) else value
-    return any(nested_deeper_than(item, limit - 1) for item in items)
-
-
-def room_state_size(state: dict) -> int:
-    """Dimensione dello stato. Rifiuta ciò che poi non si potrebbe rispedire ai giocatori."""
-    try:
-        if nested_deeper_than(state, MAX_ROOM_NESTING):
-            raise ValueError
-        return len(json.dumps(state, allow_nan=False, ensure_ascii=False).encode("utf-8"))
-    except ValueError:
-        raise HTTPException(status_code=422, detail="Stato della stanza non valido") from None
-
-
-def remember_room(store: dict, code: str, value: dict) -> None:
-    store.pop(code, None)
-    store[code] = value
-    while len(store) > MAX_ROOMS_IN_MEMORY:
-        store.pop(next(iter(store)), None)
-
-
-@app.post("/api/rooms")
-def create_or_update_room(payload: RoomCreate):
-    code = clean_room_code(payload.code)
-    hero_id = clean_room_hero(payload.heroId)
-    card_id = clean_room_card(payload.cardId)
-    now = now_utc().isoformat()
-
-    with get_conn(write=True) as conn:
-        conn.execute(
-            """
-            INSERT INTO rooms (code, hero_id, card_id, created_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(code) DO UPDATE SET
-                hero_id = excluded.hero_id,
-                card_id = excluded.card_id,
-                created_at = excluded.created_at
-            """,
-            (code, hero_id, card_id, now),
-        )
-
-    state = {
-        **ROOM_STATES.get(code, {}),
-        "code": code,
-        "p1Id": hero_id,
-        "p1Card": card_id,
-        "updatedAt": now,
-    }
-    remember_room(ROOM_STATES, code, state)
-    return {"ok": True, "code": code, "heroId": hero_id, "cardId": card_id, "state": state}
-
-
-@app.get("/api/rooms/{code}")
-def get_room(code: str):
-    clean_code = code.strip().upper()
-    live_state = ROOM_STATES.get(clean_code)
-
-    with get_conn() as conn:
-        row = conn.execute(
-            "SELECT code, hero_id, card_id, created_at FROM rooms WHERE code = ?",
-            (clean_code,),
-        ).fetchone()
-
-    if not row and not live_state:
-        raise HTTPException(status_code=404, detail="Stanza non trovata")
-
-    base_hero = live_state.get("p1Id") if live_state else row["hero_id"]
-    base_card = live_state.get("p1Card") if live_state else row["card_id"]
-    created_at = row["created_at"] if row else live_state.get("updatedAt", now_utc().isoformat())
-
-    return {
-        "code": clean_code,
-        "heroId": base_hero,
-        "cardId": base_card,
-        "createdAt": created_at,
-        "state": live_state,
-    }
-
-
-@app.post("/api/rooms/{code}/state")
-def set_room_state(code: str, payload: dict = Body(...)):
-    clean_code = clean_room_code(code)
-    now = now_utc().isoformat()
-    existing = ROOM_STATES.get(clean_code, {})
-    merged = {**existing, **payload, "code": clean_code, "updatedAt": payload.get("updatedAt") or now}
-    if room_state_size(merged) > MAX_BODY_BYTES:
-        raise HTTPException(status_code=413, detail="Stanza troppo grande")
-
-    p1_id = clean_room_hero(merged.get("p1Id") or "roxy")
-    p1_card = clean_room_card(merged.get("p1Card"))
-    remember_room(ROOM_STATES, clean_code, merged)
-    with get_conn(write=True) as conn:
-        conn.execute(
-            """
-            INSERT INTO rooms (code, hero_id, card_id, created_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(code) DO UPDATE SET
-                hero_id = excluded.hero_id,
-                card_id = excluded.card_id
-            """,
-            (clean_code, p1_id, p1_card, now),
-        )
-
-    return {"ok": True, "code": clean_code, "state": merged}
-
-
-@app.post("/api/rooms/{code}/duel")
-def save_room_duel(code: str, payload: DuelResult, authorization: str | None = Header(default=None)):
-    """Registra il risultato mostrato dal browser. Non assegna XP: il vincitore qui lo
-    dichiara il browser, quindi gli XP tornano quando il duello lo calcola il server (fase 4)."""
-    session = read_session(authorization)
-    if session is None:
-        raise tap_required()
-    entry = require_registered(session["card"])
-    clean_code = clean_room_code(code)
-    p1_card, p2_card = clean_room_card(payload.p1CardId), clean_room_card(payload.p2CardId)
-    if entry["card_id"] not in (p1_card, p2_card):
-        raise HTTPException(status_code=403, detail="La sessione appartiene a un'altra carta")
-
-    with get_conn(write=True) as conn:
-        open_card(conn, entry, session)
-        conn.execute(
-            """
-            INSERT OR IGNORE INTO rooms (code, hero_id, card_id, created_at)
-            VALUES (?, ?, ?, ?)
-            """,
-            (clean_code, clean_room_hero(payload.p1), p1_card, now_utc().isoformat()),
-        )
-
-    duel = payload.model_dump()
-    remember_room(ROOM_DUELS, clean_code, duel)
-    return {"ok": True, "code": clean_code, "duel": duel, "xpGained": 0}
-
-
-@app.get("/api/rooms/{code}/duel")
-def get_room_duel(code: str):
-    clean_code = code.strip().upper()
-    duel = ROOM_DUELS.get(clean_code)
-    return {"code": clean_code, "duel": duel}
 
 
 @app.get("/api/cards/{card_id}")
@@ -1086,10 +990,7 @@ def claim_gift(card_id: str, authorization: str | None = Header(default=None)):
             raise HTTPException(status_code=429, detail="Dono di oggi già ritirato")
 
         day = gift_day(card)
-        gift = gift_foods(day)
-        for food, qty in gift.items():
-            card["foods"][food] = min(MAX_FOOD, card["foods"].get(food, 0) + qty)
-            save_food(conn, card, food)
+        gift = {food: add_food(conn, card, food, qty) for food, qty in gift_foods(day).items()}
         card["gift_streak"] = day
         card["last_gift_date"] = today_utc_str()
         save_care(conn, card)
@@ -1131,21 +1032,346 @@ def feed_card(card_id: str, payload: FeedRequest, authorization: str | None = He
 
 @app.post("/api/cards/{card_id}/maintenance")
 def maintain_card(card_id: str, authorization: str | None = Header(default=None)):
-    """Una al giorno, dopo gli allenamenti. Toglie la fatica ma non concede allenamenti extra."""
+    """Dopo una sconfitta o dopo gli allenamenti del giorno. Toglie la fatica, non concede allenamenti extra."""
     entry = require_registered(card_id)
     session = read_session(authorization)
 
     with get_conn(write=True) as conn:
         card = open_card(conn, entry, session)
-        if card["maintained_date"] == today_utc_str():
-            raise HTTPException(status_code=429, detail="Manutenzione già fatta oggi")
         if not is_tired(card):
+            if card["maintained_date"] == today_utc_str():
+                raise HTTPException(status_code=429, detail="Manutenzione già fatta oggi")
             raise HTTPException(
-                status_code=409, detail=f"La manutenzione serve dopo {MAX_DAILY_TRAINS} allenamenti nello stesso giorno"
+                status_code=409,
+                detail=f"La manutenzione serve dopo una sconfitta o dopo {MAX_DAILY_TRAINS} allenamenti nello stesso giorno",
             )
 
-        add_energy(card, MAINTENANCE_ENERGY)
+        add_energy(card, maintenance_energy(card))
+        card["needs_care"] = 0
         card["maintained_date"] = today_utc_str()
         save_care(conn, card)
 
     return {"ok": True, "card": card_view(card, authenticated=True)}
+
+
+# ---------------------------------------------------------------------------
+# Duelli: il browser manda solo la mossa, il resto lo decide il server
+# ---------------------------------------------------------------------------
+
+def duel_fighter(card: dict) -> dict:
+    """Fotografia del campione all'inizio della sfida: punti o cibi usati dopo non contano."""
+    stat, needed = SPECIAL_NEEDS[card["hero_id"]]
+    base = BASE_ROSTER[card["hero_id"]]
+    return {
+        "hero": card["hero_id"], "name": base["name"], "level": card["level"], "mood": mood_of(card),
+        **{name: card[name] for name in STATS}, "special_boosted": card[stat] >= needed,
+    }
+
+
+def strike(fighter: dict, move: str, other: str) -> tuple[int, float]:
+    """Danno e vantaggio di una mossa contro la mossa dell'avversario (vuota se non ha scelto)."""
+    if move == "speciale":
+        power = 18 + sum(fighter[name] for name in STATS) / len(STATS) * 1.1
+        power *= SPECIAL_BOOST if fighter["special_boosted"] else 1
+    else:
+        power = 10 + fighter[move] * 1.1
+    edge = EDGE_WIN if BEATS.get(move) == other and other else EDGE_LOSE if BEATS.get(other) == move else 1.0
+    return int(power * edge * MOOD_FACTOR[fighter["mood"]] + 0.5), edge
+
+
+def play_round(number: int, fighters: list[dict], moves: list[str], hp: list[int]) -> dict:
+    """Decide un round. Colpisce per primo chi ha il vantaggio, altrimenti il più veloce."""
+    speed = [f["velocita"] for f in fighters]
+    if BEATS.get(moves[0]) == moves[1] and moves[1]:
+        first = 0
+    elif BEATS.get(moves[1]) == moves[0] and moves[0]:
+        first = 1
+    elif speed[0] != speed[1]:
+        first = 0 if speed[0] > speed[1] else 1
+    else:
+        first = (number + 1) % 2  # stessa velocità: una volta per uno
+    left, hits = list(hp), []
+    for side in (first, 1 - first):
+        if not moves[side] or left[side] <= 0:
+            continue
+        damage, edge = strike(fighters[side], moves[side], moves[1 - side])
+        left[1 - side] = max(0, left[1 - side] - damage)
+        hits.append({"side": side + 1, "move": moves[side], "dmg": damage, "edge": edge, "hp": left[1 - side]})
+    return {"n": number, "moves": moves, "hits": hits, "hp": left}
+
+
+def duel_card(conn, card_id: str) -> dict | None:
+    """Carta di un partecipante, anche se nel frattempo è stata bloccata (in quel caso niente premi)."""
+    entry = load_card_registry().get(card_id)
+    return fetch_card(conn, entry) if entry and entry["stato"] == "attiva" else None
+
+
+def pay_duel(conn, card_id: str, result: str, played: bool) -> dict:
+    """Premi e conseguenze di una sfida finita. Si chiama una volta sola, nella transazione che la chiude."""
+    reward = {"xp": 0, "leveled_up": False, "food": None, "needs_care": False, "limited": False}
+    card = duel_card(conn, card_id)
+    if card is None:
+        return reward
+    if played and card["daily_duels"] < DAILY_REWARDED_DUELS:
+        reward["xp"] = DUEL_XP[result]
+        card, reward["leveled_up"] = apply_xp(card, reward["xp"])
+        save_xp(conn, card)
+        if result != "lose":
+            reward["food"] = {**food_info(card, "comune"), "qty": add_food(conn, card, "comune", 1)}
+    elif played:
+        reward["limited"] = True
+    if played:
+        card["daily_duels"] += 1
+    if result == "lose":
+        card["needs_care"] = 1
+        reward["needs_care"] = True
+    save_care(conn, card)
+    return reward
+
+
+def finish_duel(conn, duel: dict, winner: int, reason: str) -> None:
+    """winner: 1 o 2, 0 per il pareggio. Senza nemmeno un round giocato non ci sono premi."""
+    duel.update(stato="finito", winner=winner, reason=reason)
+    played = any(r["hits"] for r in duel["rounds"])
+    for side in (1, 2):
+        result = "tie" if winner == 0 else "win" if winner == side else "lose"
+        duel[f"reward{side}"] = pay_duel(conn, duel[f"card{side}"], result, played)
+
+
+def close_round(conn, duel: dict, now: datetime) -> None:
+    """Decide il round in corso con le mosse arrivate e apre il successivo o chiude la sfida."""
+    moves = [duel["move1"], duel["move2"]]
+    if not any(moves):
+        duel.update(stato="annullato", reason="tempo")
+        return
+    entry = play_round(duel["round"], [duel["fighter1"], duel["fighter2"]], moves, [duel["hp1"], duel["hp2"]])
+    before = duel["rounds"][-1]["moves"] if duel["rounds"] else ["-", "-"]
+    duel["rounds"].append(entry)
+    duel["hp1"], duel["hp2"] = entry["hp"]
+    duel.update(move1="", move2="", round_at=now.isoformat())
+    absent = next((side for side in (0, 1) if not moves[side] and not before[side]), None)
+    if 0 in entry["hp"]:
+        finish_duel(conn, duel, 2 if duel["hp1"] == 0 else 1, "ko")
+    elif absent is not None:  # due round di fila senza scegliere: ha lasciato la sfida
+        finish_duel(conn, duel, 2 - absent, "assente")
+    elif duel["round"] >= DUEL_ROUNDS:
+        finish_duel(conn, duel, 0 if duel["hp1"] == duel["hp2"] else 1 if duel["hp1"] > duel["hp2"] else 2, "punti")
+    else:
+        duel["round"] += 1
+
+
+def duel_deadline(duel: dict) -> datetime:
+    seconds = DUEL_WAIT_SECONDS if duel["stato"] == "attesa" else DUEL_MOVE_SECONDS
+    return datetime.fromisoformat(duel["round_at"]) + timedelta(seconds=seconds)
+
+
+def is_open(duel: dict) -> bool:
+    return duel["stato"] in ("attesa", "corso")
+
+
+def is_late(duel: dict | None) -> bool:
+    return bool(duel) and is_open(duel) and now_utc() >= duel_deadline(duel)
+
+
+def read_duel(row) -> dict:
+    duel = dict(row)
+    for name in ("fighter1", "fighter2", "rounds", "reward1", "reward2"):
+        duel[name] = json.loads(duel[name]) if duel[name] else None
+    return duel
+
+
+def save_duel(conn, duel: dict) -> None:
+    flat = {k: json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v or "" for k, v in duel.items()}
+    for name in ("round", "hp1", "hp2", "winner"):
+        flat[name] = duel[name]
+    flat["updated_at"] = now_utc().isoformat()
+    conn.execute(
+        """
+        UPDATE duels
+        SET stato = :stato, card2 = :card2, fighter1 = :fighter1, fighter2 = :fighter2, round = :round,
+            round_at = :round_at, move1 = :move1, move2 = :move2, hp1 = :hp1, hp2 = :hp2, rounds = :rounds,
+            winner = :winner, reason = :reason, reward1 = :reward1, reward2 = :reward2, updated_at = :updated_at
+        WHERE duel_id = :duel_id
+        """,
+        flat,
+    )
+
+
+def find_duel(conn, card_id: str, duel_id: str | None = None) -> dict | None:
+    """La sfida aperta della carta, oppure quella indicata se la carta vi partecipa."""
+    if duel_id is None:
+        row = conn.execute(
+            """
+            SELECT * FROM duels WHERE (card1 = ? OR card2 = ?) AND stato IN ('attesa', 'corso')
+            ORDER BY created_at DESC LIMIT 1
+            """,
+            (card_id, card_id),
+        ).fetchone()
+    elif not re.fullmatch(r"[0-9a-f]{24}", duel_id):
+        return None
+    else:
+        row = conn.execute(
+            "SELECT * FROM duels WHERE duel_id = ? AND (card1 = ? OR card2 = ?)", (duel_id, card_id, card_id)
+        ).fetchone()
+    return read_duel(row) if row else None
+
+
+def catch_up(conn, duel: dict | None) -> dict | None:
+    """Applica i tempi scaduti. Nessun orologio in sottofondo: si fa alla prima lettura."""
+    late = is_late(duel)
+    while is_late(duel):
+        if duel["stato"] == "attesa":
+            duel.update(stato="annullato", reason="scaduta")
+        else:
+            close_round(conn, duel, duel_deadline(duel))
+    if late:
+        save_duel(conn, duel)
+    return duel
+
+
+def duel_view(duel: dict | None, card_id: str) -> dict:
+    """La sfida vista da una delle due carte. La mossa dell'avversario compare solo a round deciso."""
+    if duel is None:
+        return {"duel": None}
+    me = 1 if duel["card1"] == card_id else 2
+    foe = 3 - me
+
+    def fighter(side: int) -> dict | None:
+        data = duel[f"fighter{side}"]
+        if not data:
+            return None
+        used = any(r["moves"][side - 1] == "speciale" for r in duel["rounds"])
+        return {**data, "hp": duel[f"hp{side}"], "special_used": used, "ready": bool(duel[f"move{side}"])}
+
+    view = {
+        "id": duel["duel_id"], "code": duel["code"], "status": duel["stato"], "round": duel["round"],
+        "max_rounds": DUEL_ROUNDS, "full_hp": DUEL_HP, "me": fighter(me), "foe": fighter(foe),
+        "rounds": [
+            {
+                "n": r["n"], "my_move": r["moves"][me - 1], "foe_move": r["moves"][foe - 1],
+                "hits": [{**{k: v for k, v in h.items() if k != "side"}, "mine": h["side"] == me} for h in r["hits"]],
+            }
+            for r in duel["rounds"]
+        ],
+        "seconds_left": max(0, int((duel_deadline(duel) - now_utc()).total_seconds())) if is_open(duel) else 0,
+        "result": None, "reason": duel["reason"], "reward": None,
+    }
+    if duel["stato"] == "finito":
+        view["result"] = "tie" if duel["winner"] == 0 else "win" if duel["winner"] == me else "lose"
+        view["reward"] = duel[f"reward{me}"]
+    return {"duel": view}
+
+
+def new_duel_code(conn) -> str:
+    while True:
+        code = "".join(secrets.choice(DUEL_CODE_CHARS) for _ in range(5))
+        if not conn.execute("SELECT 1 FROM duels WHERE code = ? AND stato = 'attesa'", (code,)).fetchone():
+            return code
+
+
+@app.post("/api/cards/{card_id}/duel")
+def start_duel(card_id: str, payload: DuelStart, authorization: str | None = Header(default=None)):
+    """Crea una sfida o entra in quella di un amico. Una carta ha una sola sfida aperta alla volta."""
+    entry = require_registered(card_id)
+    session = read_session(authorization)
+    code = (payload.code or "").strip().upper()
+    now = now_utc().isoformat()
+
+    with get_conn(write=True) as conn:
+        card = open_card(conn, entry, session)
+        me = entry["card_id"]
+        current = catch_up(conn, find_duel(conn, me))
+        if current and is_open(current):
+            if current["stato"] == "corso" or not code or code == current["code"]:
+                return duel_view(current, me)  # sfida già iniziata: si riprende da dov'era
+
+        if not code:
+            duel_id = secrets.token_hex(12)
+            conn.execute(
+                "INSERT INTO duels (duel_id, code, stato, card1, round_at, created_at, updated_at) VALUES (?, ?, 'attesa', ?, ?, ?, ?)",
+                (duel_id, new_duel_code(conn), me, now, now, now),
+            )
+            return duel_view(find_duel(conn, me, duel_id), me)
+
+        row = None
+        if re.fullmatch(f"[{DUEL_CODE_CHARS}]{{5}}", code):
+            row = conn.execute("SELECT * FROM duels WHERE code = ? AND stato = 'attesa'", (code,)).fetchone()
+        duel = catch_up(conn, read_duel(row)) if row else None
+        rival = duel_card(conn, duel["card1"]) if duel and duel["stato"] == "attesa" else None
+        if rival is not None:
+            if current and is_open(current):  # aveva una sfida propria ancora senza avversario
+                current.update(stato="annullato", reason="ritirata")
+                save_duel(conn, current)
+            duel.update(
+                stato="corso", card2=me, fighter1=duel_fighter(rival), fighter2=duel_fighter(card),
+                round=1, round_at=now, hp1=DUEL_HP, hp2=DUEL_HP,
+            )
+            save_duel(conn, duel)
+            return duel_view(duel, me)
+    # Fuori dalla transazione: quello che è scaduto resta salvato come scaduto.
+    raise HTTPException(status_code=404, detail="Sfida non trovata: controlla il codice o chiedine uno nuovo")
+
+
+@app.get("/api/cards/{card_id}/duel")
+def read_card_duel(
+    card_id: str, response: Response, duel_id: str | None = None, authorization: str | None = Header(default=None)
+):
+    response.headers["Cache-Control"] = "no-store"
+    entry = require_registered(card_id)
+    session = read_session(authorization)
+    with get_conn() as conn:
+        open_card(conn, entry, session)
+        duel = find_duel(conn, entry["card_id"], duel_id)
+    if is_late(duel):
+        with get_conn(write=True) as conn:
+            duel = catch_up(conn, find_duel(conn, entry["card_id"], duel["duel_id"]))
+    if duel and not is_open(duel) and (duel_id is None or seconds_since(duel["updated_at"]) > DUEL_RESULT_SECONDS):
+        duel = None
+    return duel_view(duel, entry["card_id"])
+
+
+@app.post("/api/cards/{card_id}/duel/move")
+def play_duel_move(card_id: str, payload: DuelMove, authorization: str | None = Header(default=None)):
+    """Registra la mossa del round. Ripetere la stessa richiesta non cambia nulla."""
+    entry = require_registered(card_id)
+    session = read_session(authorization)
+    if payload.move not in DUEL_MOVES:
+        raise HTTPException(status_code=400, detail="Mossa non valida")
+
+    with get_conn(write=True) as conn:
+        open_card(conn, entry, session)
+        me = entry["card_id"]
+        duel = catch_up(conn, find_duel(conn, me, payload.duel_id))
+        if duel is None:
+            raise HTTPException(status_code=404, detail="Sfida non trovata")
+        side = 1 if duel["card1"] == me else 2
+        if duel["stato"] == "corso" and payload.round == duel["round"] and not duel[f"move{side}"]:
+            used = any(r["moves"][side - 1] == "speciale" for r in duel["rounds"])
+            if payload.move == "speciale" and used:
+                raise HTTPException(status_code=409, detail="Speciale già usata in questa sfida")
+            duel[f"move{side}"] = payload.move
+            if duel["move1"] and duel["move2"]:
+                close_round(conn, duel, now_utc())
+            save_duel(conn, duel)
+        # Round già deciso o mossa già mandata: si risponde con lo stato vero.
+        return duel_view(duel, me)
+
+
+@app.post("/api/cards/{card_id}/duel/leave")
+def leave_duel(card_id: str, payload: DuelRef, authorization: str | None = Header(default=None)):
+    """Prima dell'avversario annulla la sfida, dopo vale come sconfitta."""
+    entry = require_registered(card_id)
+    session = read_session(authorization)
+    with get_conn(write=True) as conn:
+        open_card(conn, entry, session)
+        me = entry["card_id"]
+        duel = catch_up(conn, find_duel(conn, me, payload.duel_id))
+        if duel is None:
+            raise HTTPException(status_code=404, detail="Sfida non trovata")
+        if duel["stato"] == "attesa":
+            duel.update(stato="annullato", reason="ritirata")
+            save_duel(conn, duel)
+        elif duel["stato"] == "corso":
+            finish_duel(conn, duel, 2 if duel["card1"] == me else 1, "ritirata")
+            save_duel(conn, duel)
+        return duel_view(duel, me)
