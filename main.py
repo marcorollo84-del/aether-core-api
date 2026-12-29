@@ -1,21 +1,52 @@
+"""Aether-Core API 1.7.0 (fase 1: carte autentiche).
+
+Destinazione: Render.
+
+Variabili d'ambiente:
+  AETHER_SESSION_SECRET   obbligatoria, almeno 32 caratteri casuali. Senza, l'API non parte.
+  AETHER_CARDS_REGISTRY   percorso del registro carte (predefinito: cards_registry.json).
+                          Se il file manca o contiene errori, l'API non parte.
+  AETHER_DB_PATH          percorso del database SQLite (predefinito: aether_core.db).
+  AETHER_MAX_DAILY_TRAINS allenamenti al giorno (predefinito: 3).
+  AETHER_TRAIN_XP         XP per ogni allenamento (predefinito: 40).
+  AETHER_ENV              "dev" solo sul proprio PC: accetta le pagine aperte in locale.
+"""
+
+import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
+import re
 import sqlite3
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import Body, FastAPI, HTTPException
+from cryptography.hazmat.primitives.ciphers.algorithms import AES
+from cryptography.hazmat.primitives.cmac import CMAC
+from fastapi import Body, FastAPI, Header, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+API_VERSION = "1.7.0"
 DB_PATH = os.getenv("AETHER_DB_PATH", "aether_core.db")
 REGISTRY_PATH = Path(os.getenv("AETHER_CARDS_REGISTRY", "cards_registry.json"))
 MAX_DAILY_TRAINS = int(os.getenv("AETHER_MAX_DAILY_TRAINS", "3"))
-SDM_STRICT_VERIFY = os.getenv("AETHER_SDM_STRICT", "0").strip() in ("1", "true", "yes")
-SDM_FALLBACK_SECRET = os.getenv("AETHER_SDM_SECRET", "change-me-in-env").encode("utf-8")
+TRAIN_XP = int(os.getenv("AETHER_TRAIN_XP", "40"))
+IS_DEV = os.getenv("AETHER_ENV", "").strip().lower() == "dev"
+
+SESSION_SECONDS = 30 * 60      # durata della sessione dopo uno scan valido
+SCAN_REPEAT_SECONDS = 60       # stesso scan inviato due volte: accettato solo entro questo tempo
+TRAIN_REPEAT_SECONDS = 20      # un minigioco dura 30 secondi: un secondo invio più rapido è un doppione
+MIN_SECRET_LENGTH = 32
+MAX_BODY_BYTES = 16 * 1024     # nessuna richiesta del gioco si avvicina a questa misura
+MAX_ROOMS_IN_MEMORY = 500      # oltre, si dimentica la stanza più vecchia
+CARD_ID_PATTERN = r"[A-Z0-9-]{10,40}"
+
+log = logging.getLogger("uvicorn.error")
 
 ROOM_DUELS: dict[str, dict] = {}
 ROOM_STATES: dict[str, dict] = {}
@@ -36,44 +67,262 @@ BASE_ROSTER = {
 }
 
 
+def now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 def today_utc_str() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    return now_utc().strftime("%Y-%m-%d")
 
 
-def get_conn():
-    conn = sqlite3.connect(DB_PATH)
+def seconds_since(iso_text: str) -> float | None:
+    if not iso_text:
+        return None
+    return (now_utc() - datetime.fromisoformat(iso_text)).total_seconds()
+
+
+@contextmanager
+def get_conn(write: bool = False):
+    """Apre il database. Con write=True blocca le altre scritture finché non ha finito:
+    due richieste contemporanee non possono superare i limiti."""
+    conn = sqlite3.connect(DB_PATH, timeout=15, isolation_level=None)
     conn.row_factory = sqlite3.Row
-    return conn
-
-
-def load_card_registry() -> dict:
-    if not REGISTRY_PATH.exists():
-        return {}
     try:
-        raw = json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
-        if isinstance(raw, dict):
-            return {str(k).strip().upper(): v for k, v in raw.items()}
-    except Exception:
-        pass
-    return {}
+        conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+        yield conn
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
 
 
-def get_card_secret(card_id: str) -> bytes:
-    reg = load_card_registry()
-    entry = reg.get(card_id.strip().upper())
-    if isinstance(entry, dict):
-        for key_name in ("sdm_key_hex", "key_hex", "secret_hex", "key"):
-            val = entry.get(key_name)
-            if isinstance(val, str) and val.strip():
-                try:
-                    return bytes.fromhex(val.strip())
-                except ValueError:
-                    return val.strip().encode("utf-8")
-    return SDM_FALLBACK_SECRET
+# ---------------------------------------------------------------------------
+# Registro delle carte vendute
+# ---------------------------------------------------------------------------
 
+class RegistryError(RuntimeError):
+    pass
+
+
+def _unique_keys(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise RegistryError("Registro carte: due voci hanno lo stesso nome")
+        out[key] = value
+    return out
+
+
+def _card_label(position: int, card_id: str) -> str:
+    """Nome da mostrare negli errori. Se somiglia a una chiave si mostra solo la posizione."""
+    if re.fullmatch(CARD_ID_PATTERN, card_id) and not re.search(r"[0-9A-F]{16}", card_id):
+        return f"la carta n. {position} ({card_id})"
+    return f"la carta n. {position}"
+
+
+def parse_registry(text: str) -> dict[str, dict]:
+    """Controlla ogni carta. I messaggi di errore non contengono mai le chiavi."""
+    try:
+        raw = json.loads(text, object_pairs_hook=_unique_keys)
+    except json.JSONDecodeError as err:
+        raise RegistryError(f"Registro carte: JSON non valido alla riga {err.lineno}") from None
+    if not isinstance(raw, dict):
+        raise RegistryError("Registro carte: deve essere un oggetto { card_id: {...} }")
+
+    cards: dict[str, dict] = {}
+    seen_keys: dict[bytes, str] = {}
+    for position, (raw_id, entry) in enumerate(raw.items(), start=1):
+        card_id = raw_id.strip().upper()
+        label = _card_label(position, card_id)
+        if card_id in cards:
+            raise RegistryError(f"Registro carte: {label} compare due volte")
+        if not re.fullmatch(CARD_ID_PATTERN, card_id) or re.search(r"[0-9A-F]{16}", card_id):
+            raise RegistryError(f"Registro carte: {label} ha un nome non valido (da 10 a 40 lettere, numeri e trattini)")
+        if not isinstance(entry, dict):
+            raise RegistryError(f"Registro carte: {label} non è un oggetto")
+
+        hero_id = str(entry.get("hero_id", "")).strip().lower()
+        key_hex = str(entry.get("sdm_key_hex", "")).strip()
+        stato = str(entry.get("stato", "attiva")).strip().lower()
+
+        if hero_id not in BASE_ROSTER:
+            raise RegistryError(f"Registro carte: {label} ha un hero_id sconosciuto")
+        if not re.fullmatch(r"[0-9A-Fa-f]{32}", key_hex):
+            raise RegistryError(f"Registro carte: {label} ha una sdm_key_hex non valida (servono 32 cifre esadecimali)")
+        if stato not in ("attiva", "bloccata"):
+            raise RegistryError(f"Registro carte: {label} deve avere stato attiva o bloccata")
+
+        key = bytes.fromhex(key_hex)
+        if key == bytes(16):
+            raise RegistryError(f"Registro carte: {label} usa ancora la chiave di fabbrica")
+        if key in seen_keys:
+            raise RegistryError(f"Registro carte: {label} e {seen_keys[key]} hanno la stessa chiave")
+        seen_keys[key] = label
+        cards[card_id] = {"card_id": card_id, "hero_id": hero_id, "key": key, "stato": stato}
+    return cards
+
+
+_REGISTRY: dict = {"stamp": None, "cards": {}}
+
+
+def load_card_registry(startup: bool = False) -> dict[str, dict]:
+    """Rilegge il file solo se è cambiato. All'avvio un errore ferma l'API; dopo,
+    un file rovinato viene segnalato nei log e resta valida l'ultima versione buona."""
+    try:
+        info = REGISTRY_PATH.stat()
+        stamp = (info.st_mtime_ns, info.st_size)
+        if startup or stamp != _REGISTRY["stamp"]:
+            _REGISTRY["cards"] = parse_registry(REGISTRY_PATH.read_text(encoding="utf-8-sig"))
+            _REGISTRY["stamp"] = stamp
+    except (OSError, UnicodeDecodeError, RegistryError) as err:
+        if startup:
+            if isinstance(err, RegistryError):
+                raise
+            raise RegistryError(f"Registro carte non leggibile: {REGISTRY_PATH}") from None
+        log.error("Registro carte non aggiornato, uso la versione precedente: %s", err)
+    return _REGISTRY["cards"]
+
+
+def require_registered(card_id: str) -> dict:
+    entry = load_card_registry().get(card_id.strip().upper())
+    if entry is None:
+        raise HTTPException(status_code=404, detail="Carta non registrata")
+    if entry["stato"] != "attiva":
+        raise HTTPException(status_code=403, detail="Carta bloccata: contatta l'assistenza")
+    return entry
+
+
+# ---------------------------------------------------------------------------
+# Firma del chip NTAG 424 DNA (SUN, modalità AES)
+# ---------------------------------------------------------------------------
+
+def aes_cmac(key: bytes, data: bytes) -> bytes:
+    mac = CMAC(AES(key))
+    mac.update(data)
+    return mac.finalize()
+
+
+SIGNED_CHARS = 28
+
+
+def signed_text(card_id: str, counter_hex: str) -> bytes:
+    """Il pezzo di link che il chip firma: i 28 caratteri subito prima della firma.
+
+    provision_card.py configura SDMMACInputOffset 28 byte prima di SDMMACOffset, quindi
+    la regola vale per tutte le carte, qualunque sia la lunghezza del nome."""
+    return f"?card={card_id}&c={counter_hex}&m=".encode("ascii")[-SIGNED_CHARS:]
+
+
+def sun_mac(key: bytes, counter: int, signed: bytes) -> str:
+    """Firma SUN. L'UID non entra nel calcolo perché il chip non lo scrive nel link
+    (SDMOptions 0x41; datasheet NXP NT4H2421Gx, 9.3.9.1)."""
+    sv2 = (bytes.fromhex("3CC300010080") + counter.to_bytes(3, "little")).ljust(16, b"\x00")
+    return aes_cmac(aes_cmac(key, sv2), signed)[1::2].hex().upper()
+
+
+def key_tag(key: bytes) -> str:
+    """Impronta della chiave, da cui la chiave non si ricava. Serve a capire se la carta
+    è stata riprogrammata: in quel caso il chip riparte a contare da zero."""
+    return hmac.new(key, b"aether-key-tag", hashlib.sha256).hexdigest()[:16]
+
+
+def verify_scan(entry: dict, counter_hex: str | None, mac_hex: str | None) -> int:
+    """Restituisce il contatore se la firma è vera, altrimenti 403. Non scrive nulla."""
+    invalid = HTTPException(status_code=403, detail="Firma NFC non valida")
+    if not re.fullmatch(r"[0-9A-Fa-f]{6}", counter_hex or ""):
+        raise invalid
+    if not re.fullmatch(r"[0-9A-Fa-f]{16}", mac_hex or ""):
+        raise invalid
+    counter = int(counter_hex, 16)
+    received = mac_hex.upper()
+    expected = sun_mac(entry["key"], counter, signed_text(entry["card_id"], counter_hex.upper()))
+    if not hmac.compare_digest(expected, received):
+        raise invalid
+    return counter
+
+
+# ---------------------------------------------------------------------------
+# Token di sessione
+# ---------------------------------------------------------------------------
+
+def check_session_secret() -> bytes:
+    secret = os.getenv("AETHER_SESSION_SECRET", "").strip()
+    if len(secret) < MIN_SECRET_LENGTH:
+        raise RuntimeError(
+            f"AETHER_SESSION_SECRET mancante o troppo corta: servono almeno {MIN_SECRET_LENGTH} caratteri casuali"
+        )
+    if len(set(secret)) < 10:
+        raise RuntimeError("AETHER_SESSION_SECRET troppo semplice: usa un valore casuale")
+    return secret.encode("utf-8")
+
+
+def _sign(body: str) -> str:
+    digest = hmac.new(check_session_secret(), body.encode("ascii"), hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+
+
+def create_session_token(entry: dict, counter: int) -> str:
+    data = json.dumps({
+        "card": entry["card_id"],
+        "ctr": counter,
+        "tag": key_tag(entry["key"]),
+        "exp": int(now_utc().timestamp()) + SESSION_SECONDS,
+    })
+    body = base64.urlsafe_b64encode(data.encode("utf-8")).decode("ascii").rstrip("=")
+    return f"{body}.{_sign(body)}"
+
+
+def read_session(authorization: str | None) -> dict | None:
+    """Contenuto del token, oppure None se il token manca, è falso o è scaduto."""
+    match = re.fullmatch(r"[Bb]earer ([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)", authorization or "")
+    if not match:
+        return None
+    body, signature = match.groups()
+    if not hmac.compare_digest(_sign(body), signature):
+        return None
+    data = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+    if data["exp"] <= now_utc().timestamp():
+        return None
+    return data
+
+
+def is_current_session(session: dict | None, entry: dict, card: dict) -> bool:
+    """Vale solo la sessione dell'ultimo scan: ogni nuovo scan chiude quelle precedenti."""
+    return (
+        session is not None
+        and session["card"] == entry["card_id"]
+        and session["tag"] == key_tag(entry["key"]) == card["key_tag"]
+        and session["ctr"] == card["verified_counter"]
+    )
+
+
+def tap_required() -> HTTPException:
+    return HTTPException(
+        status_code=401, detail="Avvicina la carta per giocare", headers={"WWW-Authenticate": "Bearer"}
+    )
+
+
+def open_card(conn, entry: dict, session: dict | None) -> dict:
+    """Legge la carta da modificare e controlla la sessione, nella stessa transazione della modifica."""
+    if session is None:
+        raise tap_required()
+    if session["card"] != entry["card_id"]:
+        raise HTTPException(status_code=403, detail="La sessione appartiene a un'altra carta")
+    card = fetch_card(conn, entry)
+    if not is_current_session(session, entry, card):
+        raise tap_required()
+    return card
+
+
+# ---------------------------------------------------------------------------
+# Database
+# ---------------------------------------------------------------------------
 
 def init_db():
-    with get_conn() as conn:
+    with get_conn(write=True) as conn:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS rooms (
@@ -114,8 +363,28 @@ def init_db():
             conn.execute("ALTER TABLE cards ADD COLUMN last_train_date TEXT NOT NULL DEFAULT ''")
         if "last_counter" not in c_cols:
             conn.execute("ALTER TABLE cards ADD COLUMN last_counter INTEGER NOT NULL DEFAULT 0")
+        # Fase 1. last_scan_at vuoto = la carta non ha mai avuto uno scan verificato.
+        if "last_scan_at" not in c_cols:
+            conn.execute("ALTER TABLE cards ADD COLUMN last_scan_at TEXT NOT NULL DEFAULT ''")
+        if "last_train_at" not in c_cols:
+            conn.execute("ALTER TABLE cards ADD COLUMN last_train_at TEXT NOT NULL DEFAULT ''")
+        # Contatore verificato, separato da last_counter: la 1.6.0 può scrivere in last_counter
+        # valori falsi, e tornando alla versione nuova la carta vera resterebbe bloccata.
+        if "verified_counter" not in c_cols:
+            conn.execute("ALTER TABLE cards ADD COLUMN verified_counter INTEGER NOT NULL DEFAULT 0")
+        # Impronta della chiave con cui è stato verificato verified_counter.
+        if "key_tag" not in c_cols:
+            conn.execute("ALTER TABLE cards ADD COLUMN key_tag TEXT NOT NULL DEFAULT ''")
 
-        conn.commit()
+
+def warn_unverified_cards():
+    """Le versioni fino alla 1.6.0 creavano carte senza controlli: segnala quelle ora registrate."""
+    with get_conn() as conn:
+        rows = conn.execute("SELECT card_id FROM cards WHERE last_scan_at = ''").fetchall()
+    registered = load_card_registry()
+    old = [r["card_id"] for r in rows if r["card_id"] in registered]
+    if old:
+        log.warning("Carte con progressi creati prima dei controlli NFC, da verificare: %s", ", ".join(old))
 
 
 def normalize_daily_trains(card: dict) -> dict:
@@ -124,42 +393,6 @@ def normalize_daily_trains(card: dict) -> dict:
         card["daily_trains"] = 0
         card["last_train_date"] = today
     return card
-
-
-def verify_sdm_if_present(card: dict, counter_hex: str | None, cmac_hex: str | None) -> tuple[bool, int | None]:
-    if not counter_hex and not cmac_hex:
-        return True, None
-
-    if not counter_hex or not cmac_hex:
-        return False, None
-
-    clean_c = counter_hex.strip()
-    clean_m = cmac_hex.strip().upper()
-    if not clean_m or len(clean_m) < 8:
-        return False, None
-
-    try:
-        counter_val = int(clean_c, 16)
-    except ValueError:
-        return False, None
-
-    last_counter = int(card.get("last_counter") or 0)
-    # Se è esattamente lo stesso contatore appena aperto nella stessa sessione browser non blocchiamo,
-    # blocchiamo solo un contatore STRETTAMENTE inferiore (replay vecchio)
-    if counter_val < last_counter:
-        return False, counter_val
-
-    if SDM_STRICT_VERIFY:
-        secret = get_card_secret(card["card_id"])
-        expected_sig = hmac.new(
-            secret,
-            f"{card['card_id']}:{counter_val:06X}".encode("utf-8"),
-            hashlib.sha256,
-        ).hexdigest()[: len(clean_m)].upper()
-        if not hmac.compare_digest(expected_sig, clean_m):
-            return False, counter_val
-
-    return True, counter_val
 
 
 def apply_xp(row_dict: dict, gained_xp: int) -> tuple[dict, bool]:
@@ -183,32 +416,11 @@ def apply_xp(row_dict: dict, gained_xp: int) -> tuple[dict, bool]:
     return row_dict, leveled_up
 
 
-def get_or_create_card(conn, card_id: str, default_hero_id: str = "roxy") -> dict:
-    clean_card = card_id.strip().upper()
-    row = conn.execute("SELECT * FROM cards WHERE card_id = ?", (clean_card,)).fetchone()
-    if row:
-        card = normalize_daily_trains(dict(row))
-        # Persisti eventuale reset giornaliero se è cambiato giorno
-        if row["last_train_date"] != card["last_train_date"]:
-            conn.execute(
-                "UPDATE cards SET daily_trains = 0, last_train_date = ? WHERE card_id = ?",
-                (card["last_train_date"], clean_card),
-            )
-            conn.commit()
-        return card
-
-    reg = load_card_registry()
-    reg_entry = reg.get(clean_card, {}) if isinstance(reg.get(clean_card), dict) else {}
-    hero_key = (reg_entry.get("hero_id") or default_hero_id or "roxy").strip().lower()
-    if hero_key not in BASE_ROSTER:
-        hero_key = "roxy"
-    base = BASE_ROSTER[hero_key]
-    now = datetime.now(timezone.utc).isoformat()
-    today = today_utc_str()
-
-    record = {
-        "card_id": clean_card,
-        "hero_id": hero_key,
+def new_card_record(entry: dict) -> dict:
+    base = BASE_ROSTER[entry["hero_id"]]
+    return {
+        "card_id": entry["card_id"],
+        "hero_id": entry["hero_id"],
         "forza": base["forza"],
         "velocita": base["velocita"],
         "strategia": base["strategia"],
@@ -217,47 +429,116 @@ def get_or_create_card(conn, card_id: str, default_hero_id: str = "roxy") -> dic
         "max_xp": base["max_xp"],
         "avail_points": base["avail_points"],
         "daily_trains": 0,
-        "last_train_date": today,
+        "last_train_date": today_utc_str(),
         "last_counter": 0,
-        "updated_at": now,
+        "updated_at": now_utc().isoformat(),
+        "last_scan_at": "",
+        "last_train_at": "",
+        "verified_counter": 0,
+        "key_tag": "",
     }
+
+
+def fetch_card(conn, entry: dict) -> dict:
+    """Legge la carta senza scrivere. Una carta registrata mai scansionata ha i valori iniziali."""
+    row = conn.execute("SELECT * FROM cards WHERE card_id = ?", (entry["card_id"],)).fetchone()
+    card = normalize_daily_trains(dict(row)) if row else new_card_record(entry)
+    card["hero_id"] = entry["hero_id"]  # l'eroe lo decide il registro, non il browser
+    return card
+
+
+def ensure_card(conn, entry: dict) -> dict:
+    """Come fetch_card, ma crea la riga se manca. Da usare solo per carte registrate e verificate."""
     conn.execute(
         """
-        INSERT INTO cards (
+        INSERT OR IGNORE INTO cards (
             card_id, hero_id, forza, velocita, strategia, level, xp, max_xp,
-            avail_points, daily_trains, last_train_date, last_counter, updated_at
+            avail_points, daily_trains, last_train_date, last_counter, updated_at,
+            last_scan_at, last_train_at
         )
         VALUES (
             :card_id, :hero_id, :forza, :velocita, :strategia, :level, :xp, :max_xp,
-            :avail_points, :daily_trains, :last_train_date, :last_counter, :updated_at
+            :avail_points, :daily_trains, :last_train_date, :last_counter, :updated_at,
+            :last_scan_at, :last_train_at
         )
         """,
-        record,
+        new_card_record(entry),
     )
-    conn.commit()
-    return record
+    return fetch_card(conn, entry)
+
+
+def card_view(card: dict, authenticated: bool) -> dict:
+    hidden = {"last_scan_at", "last_train_at", "key_tag", "verified_counter", "last_counter"}
+    if not authenticated:
+        hidden.add("updated_at")
+    view = {k: v for k, v in card.items() if k not in hidden}
+    if authenticated:
+        view["last_counter"] = card["verified_counter"]
+    view["max_daily_trains"] = MAX_DAILY_TRAINS
+    view["remaining_trains"] = max(0, MAX_DAILY_TRAINS - int(card["daily_trains"]))
+    view["authenticated"] = authenticated
+    return view
+
+
+class BodyLimit:
+    """Rifiuta le richieste più grandi di MAX_BODY_BYTES prima di elaborarle."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        body, more = b"", True
+        while more:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            body += message.get("body", b"")
+            more = message.get("more_body", False)
+            if len(body) > MAX_BODY_BYTES:
+                response = JSONResponse({"detail": "Richiesta troppo grande"}, status_code=413)
+                return await response(scope, receive, send)
+        sent = False
+
+        async def replay():
+            nonlocal sent
+            if sent:
+                return await receive()
+            sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        await self.app(scope, replay, send)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    check_session_secret()
+    load_card_registry(startup=True)
     init_db()
+    warn_unverified_cards()
     yield
 
 
-app = FastAPI(title="Aether-Core API", version="1.6.0", lifespan=lifespan)
+app = FastAPI(
+    title="Aether-Core API",
+    version=API_VERSION,
+    lifespan=lifespan,
+    docs_url="/docs" if IS_DEV else None,
+    redoc_url=None,
+    openapi_url="/openapi.json" if IS_DEV else None,
+)
 
+ALLOWED_ORIGINS = ["https://layertap3d.com", "https://www.layertap3d.com"]
+
+app.add_middleware(BodyLimit)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "https://layertap3d.com",
-        "https://www.layertap3d.com",
-        "http://localhost",
-        "http://127.0.0.1",
-        "null",
-    ],
+    allow_origins=ALLOWED_ORIGINS + (["null"] if IS_DEV else []),
+    allow_origin_regex=r"http://(localhost|127\.0\.0\.1)(:\d+)?" if IS_DEV else None,
     allow_credentials=False,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["*"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 
@@ -280,30 +561,52 @@ class DuelResult(BaseModel):
     timestamp: str
 
 
-class TrainRequest(BaseModel):
-    heroId: str | None = None
-    xpGain: int = Field(default=25, ge=5, le=100)
-    c: str | None = None
-    m: str | None = None
-
-
 class SpendPointRequest(BaseModel):
     stat: str
 
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "sdmStrictVerify": SDM_STRICT_VERIFY, "maxDailyTrains": MAX_DAILY_TRAINS}
+    return {"status": "ok", "version": API_VERSION, "maxDailyTrains": MAX_DAILY_TRAINS}
+
+
+def clean_room_code(code: str) -> str:
+    clean = code.strip().upper()
+    if not re.fullmatch(r"[A-Z0-9_-]{3,16}", clean):
+        raise HTTPException(status_code=422, detail="Codice stanza non valido")
+    return clean
+
+
+def clean_room_hero(value) -> str:
+    hero_id = value.strip().lower() if isinstance(value, str) else ""
+    if hero_id not in BASE_ROSTER:
+        raise HTTPException(status_code=422, detail="Eroe non valido")
+    return hero_id
+
+
+def clean_room_card(value) -> str | None:
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Z0-9_-]{1,40}", value.strip().upper()):
+        raise HTTPException(status_code=422, detail="Carta non valida")
+    return value.strip().upper()
+
+
+def remember_room(store: dict, code: str, value: dict) -> None:
+    store.pop(code, None)
+    store[code] = value
+    while len(store) > MAX_ROOMS_IN_MEMORY:
+        store.pop(next(iter(store)), None)
 
 
 @app.post("/api/rooms")
 def create_or_update_room(payload: RoomCreate):
-    code = payload.code.strip().upper()
-    hero_id = payload.heroId.strip().lower()
-    card_id = payload.cardId.strip().upper() if payload.cardId else None
-    now = datetime.now(timezone.utc).isoformat()
+    code = clean_room_code(payload.code)
+    hero_id = clean_room_hero(payload.heroId)
+    card_id = clean_room_card(payload.cardId)
+    now = now_utc().isoformat()
 
-    with get_conn() as conn:
+    with get_conn(write=True) as conn:
         conn.execute(
             """
             INSERT INTO rooms (code, hero_id, card_id, created_at)
@@ -315,16 +618,16 @@ def create_or_update_room(payload: RoomCreate):
             """,
             (code, hero_id, card_id, now),
         )
-        conn.commit()
 
-    ROOM_STATES[code] = {
+    state = {
         **ROOM_STATES.get(code, {}),
         "code": code,
         "p1Id": hero_id,
         "p1Card": card_id,
         "updatedAt": now,
     }
-    return {"ok": True, "code": code, "heroId": hero_id, "cardId": card_id, "state": ROOM_STATES[code]}
+    remember_room(ROOM_STATES, code, state)
+    return {"ok": True, "code": code, "heroId": hero_id, "cardId": card_id, "state": state}
 
 
 @app.get("/api/rooms/{code}")
@@ -343,7 +646,7 @@ def get_room(code: str):
 
     base_hero = live_state.get("p1Id") if live_state else row["hero_id"]
     base_card = live_state.get("p1Card") if live_state else row["card_id"]
-    created_at = row["created_at"] if row else live_state.get("updatedAt", datetime.now(timezone.utc).isoformat())
+    created_at = row["created_at"] if row else live_state.get("updatedAt", now_utc().isoformat())
 
     return {
         "code": clean_code,
@@ -356,15 +659,17 @@ def get_room(code: str):
 
 @app.post("/api/rooms/{code}/state")
 def set_room_state(code: str, payload: dict = Body(...)):
-    clean_code = code.strip().upper()
-    now = datetime.now(timezone.utc).isoformat()
+    clean_code = clean_room_code(code)
+    now = now_utc().isoformat()
     existing = ROOM_STATES.get(clean_code, {})
     merged = {**existing, **payload, "code": clean_code, "updatedAt": payload.get("updatedAt") or now}
-    ROOM_STATES[clean_code] = merged
+    if len(json.dumps(merged)) > MAX_BODY_BYTES:
+        raise HTTPException(status_code=413, detail="Stanza troppo grande")
 
-    p1_id = str(merged.get("p1Id") or "roxy").strip().lower()
-    p1_card = merged.get("p1Card")
-    with get_conn() as conn:
+    p1_id = clean_room_hero(merged.get("p1Id") or "roxy")
+    p1_card = clean_room_card(merged.get("p1Card"))
+    remember_room(ROOM_STATES, clean_code, merged)
+    with get_conn(write=True) as conn:
         conn.execute(
             """
             INSERT INTO rooms (code, hero_id, card_id, created_at)
@@ -375,48 +680,36 @@ def set_room_state(code: str, payload: dict = Body(...)):
             """,
             (clean_code, p1_id, p1_card, now),
         )
-        conn.commit()
 
     return {"ok": True, "code": clean_code, "state": merged}
 
 
 @app.post("/api/rooms/{code}/duel")
-def save_room_duel(code: str, payload: DuelResult):
-    clean_code = code.strip().upper()
-    now = datetime.now(timezone.utc).isoformat()
+def save_room_duel(code: str, payload: DuelResult, authorization: str | None = Header(default=None)):
+    """Registra il risultato mostrato dal browser. Non assegna XP: il vincitore qui lo
+    dichiara il browser, quindi gli XP tornano quando il duello lo calcola il server (fase 4)."""
+    session = read_session(authorization)
+    if session is None:
+        raise tap_required()
+    entry = require_registered(session["card"])
+    clean_code = clean_room_code(code)
+    p1_card, p2_card = clean_room_card(payload.p1CardId), clean_room_card(payload.p2CardId)
+    if entry["card_id"] not in (p1_card, p2_card):
+        raise HTTPException(status_code=403, detail="La sessione appartiene a un'altra carta")
 
-    with get_conn() as conn:
+    with get_conn(write=True) as conn:
+        open_card(conn, entry, session)
         conn.execute(
             """
             INSERT OR IGNORE INTO rooms (code, hero_id, card_id, created_at)
             VALUES (?, ?, ?, ?)
             """,
-            (clean_code, payload.p1.lower(), payload.p1CardId, payload.timestamp),
+            (clean_code, clean_room_hero(payload.p1), p1_card, now_utc().isoformat()),
         )
 
-        for cid, hid, xp_amt in [
-            (payload.p1CardId, payload.p1, 40 if payload.winner.lower() == payload.p1.lower() else 15),
-            (payload.p2CardId, payload.p2, 40 if payload.winner.lower() == payload.p2.lower() else 15),
-        ]:
-            if cid:
-                card = get_or_create_card(conn, cid, hid)
-                card, _ = apply_xp(card, xp_amt)
-                card["updated_at"] = now
-                conn.execute(
-                    """
-                    UPDATE cards
-                    SET forza = :forza, velocita = :velocita, strategia = :strategia,
-                        level = :level, xp = :xp, max_xp = :max_xp, avail_points = :avail_points,
-                        daily_trains = :daily_trains, last_train_date = :last_train_date,
-                        last_counter = :last_counter, updated_at = :updated_at
-                    WHERE card_id = :card_id
-                    """,
-                    card,
-                )
-        conn.commit()
-
-    ROOM_DUELS[clean_code] = payload.model_dump()
-    return {"ok": True, "code": clean_code, "duel": ROOM_DUELS[clean_code]}
+    duel = payload.model_dump()
+    remember_room(ROOM_DUELS, clean_code, duel)
+    return {"ok": True, "code": clean_code, "duel": duel, "xpGained": 0}
 
 
 @app.get("/api/rooms/{code}/duel")
@@ -427,42 +720,71 @@ def get_room_duel(code: str):
 
 
 @app.get("/api/cards/{card_id}")
-def read_card(card_id: str, heroId: str = "roxy", c: str | None = None, m: str | None = None):
-    now = datetime.now(timezone.utc).isoformat()
-    with get_conn() as conn:
-        card = get_or_create_card(conn, card_id, heroId)
-        ok_sdm, new_counter = verify_sdm_if_present(card, c, m)
-        if not ok_sdm:
-            raise HTTPException(status_code=403, detail="Scansione NFC non valida o link già riutilizzato")
+def read_card(
+    card_id: str,
+    response: Response,
+    c: str | None = None,
+    m: str | None = None,
+    authorization: str | None = Header(default=None),
+):
+    """Con c e m validi apre una sessione. Senza, la carta è in sola lettura."""
+    response.headers["Cache-Control"] = "no-store"
+    entry = require_registered(card_id)
 
-        if new_counter is not None and new_counter > int(card.get("last_counter") or 0):
-            card["last_counter"] = new_counter
+    if c is None and m is None:
+        with get_conn() as conn:
+            card = fetch_card(conn, entry)
+        return card_view(card, authenticated=is_current_session(read_session(authorization), entry, card))
+
+    counter = verify_scan(entry, c, m)
+    tag = key_tag(entry["key"])
+    now = now_utc().isoformat()
+    with get_conn(write=True) as conn:
+        card = ensure_card(conn, entry)
+        # Il contatore salvato vale solo per la chiave attuale. Non valgono quelli di prima della
+        # fase 1, mai verificati, né quelli di una carta poi riprogrammata con una chiave nuova.
+        updated = conn.execute(
+            """
+            UPDATE cards
+            SET verified_counter = ?, last_counter = ?, last_scan_at = ?, key_tag = ?, updated_at = ?
+            WHERE card_id = ? AND (verified_counter < ? OR key_tag != ?)
+            """,
+            (counter, counter, now, tag, now, entry["card_id"], counter, tag),
+        ).rowcount
+        if updated:
+            card["verified_counter"] = counter
             card["updated_at"] = now
-            conn.execute(
-                """
-                UPDATE cards
-                SET daily_trains = :daily_trains, last_train_date = :last_train_date,
-                    last_counter = :last_counter, updated_at = :updated_at
-                WHERE card_id = :card_id
-                """,
-                card,
-            )
-            conn.commit()
+        else:
+            age = seconds_since(card["last_scan_at"])
+            if counter != card["verified_counter"] or age is None or age > SCAN_REPEAT_SECONDS:
+                raise HTTPException(status_code=403, detail="Link NFC già utilizzato: avvicina di nuovo la carta")
 
-    card["max_daily_trains"] = MAX_DAILY_TRAINS
-    card["remaining_trains"] = max(0, MAX_DAILY_TRAINS - int(card["daily_trains"]))
-    return card
+    view = card_view(card, authenticated=True)
+    view["session_token"] = create_session_token(entry, counter)
+    view["session_expires_in"] = SESSION_SECONDS
+    return view
 
 
 @app.post("/api/cards/{card_id}/train")
-def train_card(card_id: str, payload: TrainRequest):
-    now = datetime.now(timezone.utc).isoformat()
-    with get_conn() as conn:
-        card = get_or_create_card(conn, card_id, payload.heroId or "roxy")
+def train_card(card_id: str, authorization: str | None = Header(default=None)):
+    """Gli XP li decide il server: qualsiasi valore inviato dal browser viene ignorato."""
+    entry = require_registered(card_id)
+    session = read_session(authorization)
+    now = now_utc().isoformat()
 
-        ok_sdm, new_counter = verify_sdm_if_present(card, payload.c, payload.m)
-        if not ok_sdm:
-            raise HTTPException(status_code=403, detail="Scansione NFC non valida o link già riutilizzato")
+    with get_conn(write=True) as conn:
+        card = open_card(conn, entry, session)
+
+        age = seconds_since(card["last_train_at"])
+        if age is not None and age < TRAIN_REPEAT_SECONDS:
+            # Stesso allenamento inviato di nuovo (per esempio dopo un errore di rete): nessun nuovo premio.
+            return {
+                "ok": True,
+                "repeated": True,
+                "xpGained": TRAIN_XP,
+                "leveledUp": False,
+                "card": card_view(card, authenticated=True),
+            }
 
         if int(card["daily_trains"]) >= MAX_DAILY_TRAINS:
             raise HTTPException(
@@ -471,45 +793,47 @@ def train_card(card_id: str, payload: TrainRequest):
             )
 
         card["daily_trains"] = int(card["daily_trains"]) + 1
-        card["last_train_date"] = today_utc_str()
-        if new_counter is not None and new_counter > int(card.get("last_counter") or 0):
-            card["last_counter"] = new_counter
-
-        card, leveled_up = apply_xp(card, payload.xpGain)
+        card, leveled_up = apply_xp(card, TRAIN_XP)
+        card["last_train_at"] = now
         card["updated_at"] = now
         conn.execute(
             """
             UPDATE cards
-            SET forza = :forza, velocita = :velocita, strategia = :strategia,
-                level = :level, xp = :xp, max_xp = :max_xp, avail_points = :avail_points,
+            SET level = :level, xp = :xp, max_xp = :max_xp, avail_points = :avail_points,
                 daily_trains = :daily_trains, last_train_date = :last_train_date,
-                last_counter = :last_counter, updated_at = :updated_at
+                last_train_at = :last_train_at, updated_at = :updated_at
             WHERE card_id = :card_id
             """,
             card,
         )
-        conn.commit()
 
-    card["max_daily_trains"] = MAX_DAILY_TRAINS
-    card["remaining_trains"] = max(0, MAX_DAILY_TRAINS - int(card["daily_trains"]))
-    return {"ok": True, "leveledUp": leveled_up, "card": card}
+    return {
+        "ok": True,
+        "repeated": False,
+        "xpGained": TRAIN_XP,
+        "leveledUp": leveled_up,
+        "card": card_view(card, authenticated=True),
+    }
 
 
 @app.post("/api/cards/{card_id}/spend-point")
-def spend_card_point(card_id: str, payload: SpendPointRequest):
+def spend_card_point(card_id: str, payload: SpendPointRequest, authorization: str | None = Header(default=None)):
+    entry = require_registered(card_id)
+    session = read_session(authorization)
+    if session is None:
+        raise tap_required()
     stat = payload.stat.strip().lower()
     if stat not in ("forza", "velocita", "strategia"):
         raise HTTPException(status_code=400, detail="Statistica non valida")
 
-    now = datetime.now(timezone.utc).isoformat()
-    with get_conn() as conn:
-        card = get_or_create_card(conn, card_id)
+    with get_conn(write=True) as conn:
+        card = open_card(conn, entry, session)
         if card["avail_points"] <= 0:
             raise HTTPException(status_code=400, detail="Nessun punto abilità disponibile")
 
         card[stat] = min(20, card[stat] + 1)
         card["avail_points"] -= 1
-        card["updated_at"] = now
+        card["updated_at"] = now_utc().isoformat()
         conn.execute(
             """
             UPDATE cards
@@ -519,7 +843,5 @@ def spend_card_point(card_id: str, payload: SpendPointRequest):
             """,
             card,
         )
-        conn.commit()
-    card["max_daily_trains"] = MAX_DAILY_TRAINS
-    card["remaining_trains"] = max(0, MAX_DAILY_TRAINS - int(card["daily_trains"]))
-    return {"ok": True, "card": card}
+
+    return {"ok": True, "card": card_view(card, authenticated=True)}
