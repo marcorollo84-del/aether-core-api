@@ -1,4 +1,4 @@
-"""Aether-Core API 2.0.0 (duelli decisi dal server).
+"""Aether-Core API 2.1.0 (duelli decisi dal server, anche con un avversario a caso).
 
 Destinazione: Render.
 
@@ -33,7 +33,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-API_VERSION = "2.0.0"
+API_VERSION = "2.1.0"
 DB_PATH = os.getenv("AETHER_DB_PATH", "aether_core.db")
 REGISTRY_PATH = Path(os.getenv("AETHER_CARDS_REGISTRY", "cards_registry.json"))
 MAX_DAILY_TRAINS = int(os.getenv("AETHER_MAX_DAILY_TRAINS", "3"))
@@ -99,6 +99,10 @@ SPECIAL_NEEDS = {
 }
 DUEL_WAIT_SECONDS = 15 * 60     # una sfida senza avversario scade
 DUEL_MOVE_SECONDS = 75          # tempo per scegliere, animazioni del round prima comprese
+DUEL_FIRST_MOVE_SECONDS = 120   # primo round con un amico: chi ha mandato l'invito è ancora nella chat
+DUEL_SEEN_SECONDS = 12          # chi cerca un avversario conta solo se la sua pagina è ancora aperta
+DUEL_SHOW_SECONDS = 15          # abbinato a caso ma mai comparso: la sfida si annulla senza sconfitta
+DUEL_SEEN_EVERY = 3             # ogni quanto si annota che è ancora lì
 DUEL_RESULT_SECONDS = 30 * 60   # per quanto si può rileggere una sfida finita
 DUEL_XP = {"win": 40, "tie": 20, "lose": 15}
 DAILY_REWARDED_DUELS = 5        # oltre si gioca per divertimento, senza XP né cibo
@@ -485,6 +489,11 @@ def init_db():
             )
             """
         )
+        # Sfida casuale. mode: vuoto con un amico, "casuale" con chi capita. seen_at: ultima volta visto in attesa.
+        d_cols = {r["name"] for r in conn.execute("PRAGMA table_info(duels)")}
+        for name in ("mode", "seen_at"):
+            if name not in d_cols:
+                conn.execute(f"ALTER TABLE duels ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
         for column in ("card1", "card2", "code"):
             conn.execute(f"CREATE INDEX IF NOT EXISTS duels_{column} ON duels ({column}, stato)")
 
@@ -828,6 +837,7 @@ class FeedRequest(BaseModel):
 
 class DuelStart(BaseModel):
     code: str | None = None  # senza codice si crea una sfida, con il codice si entra in quella di un amico
+    random: bool = False     # cerca chiunque stia cercando; con un codice non conta
 
 
 class DuelMove(BaseModel):
@@ -838,6 +848,7 @@ class DuelMove(BaseModel):
 
 class DuelRef(BaseModel):
     duel_id: str
+    only_waiting: bool = False  # chi lascia la pagina esce dalla ricerca, ma non da una sfida già iniziata
 
 
 @app.get("/health")
@@ -1161,7 +1172,10 @@ def close_round(conn, duel: dict, now: datetime) -> None:
 
 
 def duel_deadline(duel: dict) -> datetime:
-    seconds = DUEL_WAIT_SECONDS if duel["stato"] == "attesa" else DUEL_MOVE_SECONDS
+    if duel["stato"] == "attesa":
+        seconds = DUEL_WAIT_SECONDS
+    else:
+        seconds = DUEL_FIRST_MOVE_SECONDS if duel["round"] == 1 and not duel["mode"] else DUEL_MOVE_SECONDS
     return datetime.fromisoformat(duel["round_at"]) + timedelta(seconds=seconds)
 
 
@@ -1169,8 +1183,15 @@ def is_open(duel: dict) -> bool:
     return duel["stato"] in ("attesa", "corso")
 
 
+def is_ghost(duel: dict) -> bool:
+    """Sfida casuale in cui chi era in coda non si è mai fatto vivo dopo l'abbinamento."""
+    if duel["stato"] != "corso" or not duel["mode"] or duel["seen_at"]:
+        return False
+    return now_utc() >= datetime.fromisoformat(duel["round_at"]) + timedelta(seconds=DUEL_SHOW_SECONDS)
+
+
 def is_late(duel: dict | None) -> bool:
-    return bool(duel) and is_open(duel) and now_utc() >= duel_deadline(duel)
+    return bool(duel) and is_open(duel) and (is_ghost(duel) or now_utc() >= duel_deadline(duel))
 
 
 def read_duel(row) -> dict:
@@ -1222,6 +1243,8 @@ def catch_up(conn, duel: dict | None) -> dict | None:
     while is_late(duel):
         if duel["stato"] == "attesa":
             duel.update(stato="annullato", reason="scaduta")
+        elif is_ghost(duel):
+            duel.update(stato="annullato", reason="fantasma")
         else:
             close_round(conn, duel, duel_deadline(duel))
     if late:
@@ -1241,10 +1264,12 @@ def duel_view(duel: dict | None, card_id: str) -> dict:
         if not data:
             return None
         used = any(r["moves"][side - 1] == "speciale" for r in duel["rounds"])
+        if side == foe:  # dell'altro si dice solo quello che la pagina mostra
+            data = {name: data[name] for name in ("hero", "name", "level", "mood")}
         return {**data, "hp": duel[f"hp{side}"], "special_used": used, "ready": bool(duel[f"move{side}"])}
 
     view = {
-        "id": duel["duel_id"], "code": duel["code"], "status": duel["stato"], "round": duel["round"],
+        "id": duel["duel_id"], "code": "" if duel["mode"] else duel["code"], "random": bool(duel["mode"]), "status": duel["stato"], "round": duel["round"],
         "max_rounds": DUEL_ROUNDS, "full_hp": DUEL_HP, "me": fighter(me), "foe": fighter(foe),
         "rounds": [
             {
@@ -1269,47 +1294,123 @@ def new_duel_code(conn) -> str:
             return code
 
 
+def new_duel(conn, card_id: str, mode: str = "") -> dict:
+    duel_id, now = secrets.token_hex(12), now_utc().isoformat()
+    conn.execute(
+        """
+        INSERT INTO duels (duel_id, code, stato, card1, round_at, created_at, updated_at, mode, seen_at)
+        VALUES (?, ?, 'attesa', ?, ?, ?, ?, ?, ?)
+        """,
+        (duel_id, new_duel_code(conn), card_id, now, now, now, mode, now),
+    )
+    return find_duel(conn, card_id, duel_id)
+
+
+def cancel_wait(conn, duel: dict | None, reason: str) -> None:
+    """Chiude una sfida ancora senza avversario."""
+    if duel and duel["stato"] == "attesa":
+        duel.update(stato="annullato", reason=reason)
+        save_duel(conn, duel)
+
+
+def join_duel(conn, duel: dict, rival: dict, card: dict) -> dict:
+    """La carta entra nella sfida aperta dal rivale: da qui parte il primo round."""
+    duel.update(
+        stato="corso", card2=card["card_id"], fighter1=duel_fighter(rival), fighter2=duel_fighter(card),
+        round=1, round_at=now_utc().isoformat(), hp1=DUEL_HP, hp2=DUEL_HP,
+    )
+    save_duel(conn, duel)
+    if duel["mode"]:  # chi era in coda deve ancora farsi vivo
+        set_seen(conn, duel, "")
+    return duel
+
+
+def set_seen(conn, duel: dict, when: str) -> None:
+    duel["seen_at"] = when
+    conn.execute("UPDATE duels SET seen_at = ? WHERE duel_id = ?", (when, duel["duel_id"]))
+
+
+def needs_seen(duel: dict | None, card_id: str) -> bool:
+    return bool(duel) and duel["stato"] == "corso" and bool(duel["mode"]) and not duel["seen_at"] and duel["card1"] == card_id
+
+
+def match_random(conn, card: dict, own: dict | None) -> dict | None:
+    """Abbina la carta a chi sta cercando in questo momento: prima chi non ha già incontrato oggi, poi il livello più vicino."""
+    me, now = card["card_id"], now_utc()
+    rows = conn.execute(
+        """
+        SELECT * FROM duels WHERE stato = 'attesa' AND mode = 'casuale' AND card1 != ? AND seen_at >= ?
+        ORDER BY created_at LIMIT 50
+        """,
+        (me, (now - timedelta(seconds=DUEL_SEEN_SECONDS)).isoformat()),
+    ).fetchall()
+    best = None
+    for row in rows:
+        duel = read_duel(row)
+        rival = None if is_late(duel) else duel_card(conn, duel["card1"])
+        if rival is None:
+            continue
+        met = conn.execute(
+            """
+            SELECT COUNT(*) FROM duels WHERE stato = 'finito' AND created_at >= ?
+            AND ((card1 = ? AND card2 = ?) OR (card1 = ? AND card2 = ?))
+            """,
+            (now.date().isoformat(), me, duel["card1"], duel["card1"], me),
+        ).fetchone()[0]
+        rank = (met, abs(rival["level"] - card["level"]))
+        if best is None or rank < best[0]:
+            best = (rank, duel, rival)
+    if best is None:
+        return None
+    cancel_wait(conn, own, "abbinata")
+    return join_duel(conn, best[1], best[2], card)
+
+
 @app.post("/api/cards/{card_id}/duel")
 def start_duel(card_id: str, payload: DuelStart, authorization: str | None = Header(default=None)):
-    """Crea una sfida o entra in quella di un amico. Una carta ha una sola sfida aperta alla volta."""
+    """Crea una sfida, entra in quella di un amico o cerca un avversario. Una carta ha una sola sfida aperta alla volta."""
     entry = require_registered(card_id)
     session = read_session(authorization)
     code = (payload.code or "").strip().upper()
-    now = now_utc().isoformat()
+    mode = "casuale" if payload.random and not code else ""
 
     with get_conn(write=True) as conn:
         card = open_card(conn, entry, session)
         me = entry["card_id"]
         current = catch_up(conn, find_duel(conn, me))
-        if current and is_open(current):
-            if current["stato"] == "corso" or not code or code == current["code"]:
-                return duel_view(current, me)  # sfida già iniziata: si riprende da dov'era
+        if current and not is_open(current):
+            current = None
+        if current and current["stato"] == "corso":
+            if needs_seen(current, me):
+                set_seen(conn, current, now_utc().isoformat())
+            return duel_view(current, me)  # sfida già iniziata: si riprende da dov'era
 
         if not code:
-            duel_id = secrets.token_hex(12)
-            conn.execute(
-                "INSERT INTO duels (duel_id, code, stato, card1, round_at, created_at, updated_at) VALUES (?, ?, 'attesa', ?, ?, ?, ?)",
-                (duel_id, new_duel_code(conn), me, now, now, now),
-            )
-            return duel_view(find_duel(conn, me, duel_id), me)
+            found = match_random(conn, card, current) if mode else None
+            if found is None and current and current["mode"] == mode:
+                set_seen(conn, current, now_utc().isoformat())
+                found = current
+            if found is None:
+                cancel_wait(conn, current, "ritirata")
+                found = new_duel(conn, me, mode)
+            return duel_view(found, me)
 
+        if current and not current["mode"] and code == current["code"]:
+            return duel_view(current, me)
         row = None
         if re.fullmatch(f"[{DUEL_CODE_CHARS}]{{5}}", code):
-            row = conn.execute("SELECT * FROM duels WHERE code = ? AND stato = 'attesa'", (code,)).fetchone()
+            row = conn.execute("SELECT * FROM duels WHERE code = ? AND stato = 'attesa' AND mode = ''", (code,)).fetchone()
         duel = catch_up(conn, read_duel(row)) if row else None
         rival = duel_card(conn, duel["card1"]) if duel and duel["stato"] == "attesa" else None
         if rival is not None:
-            if current and is_open(current):  # aveva una sfida propria ancora senza avversario
-                current.update(stato="annullato", reason="ritirata")
-                save_duel(conn, current)
-            duel.update(
-                stato="corso", card2=me, fighter1=duel_fighter(rival), fighter2=duel_fighter(card),
-                round=1, round_at=now, hp1=DUEL_HP, hp2=DUEL_HP,
-            )
-            save_duel(conn, duel)
-            return duel_view(duel, me)
+            cancel_wait(conn, current, "ritirata")  # aveva una sfida propria ancora senza avversario
+            return duel_view(join_duel(conn, duel, rival, card), me)
     # Fuori dalla transazione: quello che è scaduto resta salvato come scaduto.
     raise HTTPException(status_code=404, detail="Sfida non trovata: controlla il codice o chiedine uno nuovo")
+
+
+def is_searching(duel: dict | None) -> bool:
+    return bool(duel) and duel["stato"] == "attesa" and duel["mode"] == "casuale"
 
 
 @app.get("/api/cards/{card_id}/duel")
@@ -1319,15 +1420,26 @@ def read_card_duel(
     response.headers["Cache-Control"] = "no-store"
     entry = require_registered(card_id)
     session = read_session(authorization)
+    me = entry["card_id"]
     with get_conn() as conn:
         open_card(conn, entry, session)
-        duel = find_duel(conn, entry["card_id"], duel_id)
-    if is_late(duel):
+        duel = find_duel(conn, me, duel_id)
+        # Mentre cercava è stato abbinato a chi cercava già: si segue la sfida nuova.
+        if duel and duel["reason"] == "abbinata":
+            duel = find_duel(conn, me) or duel
+    if is_late(duel) or needs_seen(duel, me) or (is_searching(duel) and seconds_since(duel["seen_at"]) >= DUEL_SEEN_EVERY):
         with get_conn(write=True) as conn:
-            duel = catch_up(conn, find_duel(conn, entry["card_id"], duel["duel_id"]))
+            card = open_card(conn, entry, session)
+            duel = catch_up(conn, find_duel(conn, me, duel["duel_id"]))
+            if is_searching(duel):
+                # Due che cercano possono non essersi visti al primo colpo: si riprova a ogni passaggio.
+                set_seen(conn, duel, now_utc().isoformat())
+                duel = match_random(conn, card, duel) or duel
+            elif needs_seen(duel, me):
+                set_seen(conn, duel, now_utc().isoformat())
     if duel and not is_open(duel) and (duel_id is None or seconds_since(duel["updated_at"]) > DUEL_RESULT_SECONDS):
         duel = None
-    return duel_view(duel, entry["card_id"])
+    return duel_view(duel, me)
 
 
 @app.post("/api/cards/{card_id}/duel/move")
@@ -1349,6 +1461,8 @@ def play_duel_move(card_id: str, payload: DuelMove, authorization: str | None = 
             used = any(r["moves"][side - 1] == "speciale" for r in duel["rounds"])
             if payload.move == "speciale" and used:
                 raise HTTPException(status_code=409, detail="Speciale già usata in questa sfida")
+            if needs_seen(duel, me):
+                set_seen(conn, duel, now_utc().isoformat())
             duel[f"move{side}"] = payload.move
             if duel["move1"] and duel["move2"]:
                 close_round(conn, duel, now_utc())
@@ -1371,6 +1485,8 @@ def leave_duel(card_id: str, payload: DuelRef, authorization: str | None = Heade
         if duel["stato"] == "attesa":
             duel.update(stato="annullato", reason="ritirata")
             save_duel(conn, duel)
+        elif duel["stato"] == "corso" and payload.only_waiting:
+            return duel_view(None, me)  # non si mostra l'avversario a chi non si è ancora fatto vivo
         elif duel["stato"] == "corso":
             finish_duel(conn, duel, 2 if duel["card1"] == me else 1, "ritirata")
             save_duel(conn, duel)
