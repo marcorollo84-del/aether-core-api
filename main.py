@@ -1,4 +1,4 @@
-"""Aether-Core API 2.1.0 (duelli decisi dal server, anche con un avversario a caso).
+"""Aether-Core API 2.2.0 (missioni del giorno, titoli e cornici).
 
 Destinazione: Render.
 
@@ -33,7 +33,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-API_VERSION = "2.1.0"
+API_VERSION = "2.2.0"
 DB_PATH = os.getenv("AETHER_DB_PATH", "aether_core.db")
 REGISTRY_PATH = Path(os.getenv("AETHER_CARDS_REGISTRY", "cards_registry.json"))
 MAX_DAILY_TRAINS = int(os.getenv("AETHER_MAX_DAILY_TRAINS", "3"))
@@ -82,6 +82,33 @@ MAX_FOOD = 20                   # scorta massima per ogni cibo
 GIFT_COMMON = 2                 # cibi comuni in ogni dono giornaliero
 # Il cibo in più cresce con i giorni di fila; dopo il settimo si ricomincia. Niente premi a caso.
 GIFT_BONUS = ("buono", "buono", "raro", "buono", "buono", "raro", "speciale")
+
+# Missioni del giorno. I premi sono solo estetici: titoli e cornici non cambiano danni, XP o cibo.
+MISSIONS = (
+    {"id": "sfida", "icon": "⚔️", "name": "Combatti una sfida", "hint": "Con un amico o con un avversario casuale"},
+    {"id": "speciale", "icon": "🌟", "name": "Usa la mossa speciale", "hint": "In una sfida vera, vinta o persa"},
+    {"id": "cura", "icon": "💚", "name": "Accudisci il campione", "hint": "Dagli un cibo o fai la manutenzione"},
+)
+# Medaglie: ognuna sblocca un titolo. "count" dice quale conteggio di tally() va guardato.
+BADGES = (
+    {"id": "sfidante", "icon": "🥇", "title": "Sfidante", "how": "Vinci la prima sfida", "count": "wins", "goal": 1},
+    {"id": "in-missione", "icon": "🎯", "title": "In Missione", "how": "Completa le 3 missioni di un giorno", "count": "days", "goal": 1},
+    {"id": "gladiatore", "icon": "🛡️", "title": "Gladiatore", "how": "Vinci 10 sfide", "count": "wins", "goal": 10},
+    {"id": "leggenda", "icon": "👑", "title": "Leggenda dell'Arena", "how": "Vinci 30 sfide", "count": "wins", "goal": 30},
+    {"id": "conquistatore", "icon": "🏰", "title": "Conquistatore", "how": "Batti un campione di ogni fazione", "count": "factions", "goal": 4},
+    {"id": "giramondo", "icon": "🌍", "title": "Giramondo", "how": "Combatti 5 sfide casuali", "count": "random", "goal": 5},
+    {"id": "spettacolo", "icon": "🎆", "title": "Re dello Spettacolo", "how": "Usa la speciale in 5 giorni diversi", "count": "speciale", "goal": 5},
+    {"id": "cuore", "icon": "💖", "title": "Cuore Grande", "how": "Accudisci il campione in 7 giorni diversi", "count": "cura", "goal": 7},
+    {"id": "fedele", "icon": "🎁", "title": "Amico Fedele", "how": "Ritira il dono per 7 giorni di fila", "count": "streak", "goal": 7},
+    {"id": "veterano", "icon": "🎖️", "title": "Veterano", "how": "Arriva al livello 6", "count": "level", "goal": 6},
+)
+# Cornici: giorni con tutte e 3 le missioni completate, anche non di fila. Dalla più semplice alla più rara.
+FRAMES = (
+    {"id": "bronzo", "name": "Bronzo", "goal": 1},
+    {"id": "argento", "name": "Argento", "goal": 3},
+    {"id": "oro", "name": "Oro", "goal": 7},
+    {"id": "aether", "name": "Aether", "goal": 15},
+)
 
 # Regole del duello: numeri iniziali, da tarare con i primi giocatori.
 DUEL_HP = 90
@@ -448,6 +475,8 @@ def init_db():
             ("last_gift_date", "TEXT NOT NULL DEFAULT ''"),
             ("gift_streak", "INTEGER NOT NULL DEFAULT 0"),
             ("needs_care", "INTEGER NOT NULL DEFAULT 0"),  # fase 4: 1 dopo una sconfitta
+            ("title_id", "TEXT NOT NULL DEFAULT ''"),      # fase 5: titolo e cornice scelti
+            ("frame_id", "TEXT NOT NULL DEFAULT ''"),
         ):
             if name not in c_cols:
                 conn.execute(f"ALTER TABLE cards ADD COLUMN {name} {definition}")
@@ -458,6 +487,28 @@ def init_db():
                 food TEXT NOT NULL,
                 qty INTEGER NOT NULL,
                 PRIMARY KEY (card_id, food)
+            )
+            """
+        )
+        # Fase 5. Una riga per missione completata: la chiave impedisce di contarla due volte nello stesso giorno.
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS missions (
+                card_id TEXT NOT NULL,
+                day TEXT NOT NULL,
+                mission TEXT NOT NULL,
+                done_at TEXT NOT NULL,
+                PRIMARY KEY (card_id, day, mission)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS badges (
+                card_id TEXT NOT NULL,
+                badge TEXT NOT NULL,
+                earned_at TEXT NOT NULL,
+                PRIMARY KEY (card_id, badge)
             )
             """
         )
@@ -604,6 +655,109 @@ def care_view(card: dict) -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# Missioni, medaglie e cornici: tutto contato dal server, niente arriva dal browser
+# ---------------------------------------------------------------------------
+
+def tally(conn, card: dict) -> dict:
+    """Conteggi su cui si basano medaglie e cornici, letti da sfide e missioni già salvate."""
+    me = card["card_id"]
+    registry = load_card_registry()
+    wins, random_duels, beaten = 0, 0, set()
+    for duel in conn.execute(
+        "SELECT card1, card2, winner, mode, rounds FROM duels WHERE stato = 'finito' AND rounds != '[]' AND (card1 = ? OR card2 = ?)",
+        (me, me),
+    ):
+        side = 0 if duel["card1"] == me else 1
+        if not any(r["moves"][side] for r in json.loads(duel["rounds"])):
+            continue  # chi non ha mai scelto una mossa non ha giocato
+        random_duels += duel["mode"] == "casuale"
+        if duel["winner"] == side + 1:
+            wins += 1
+            rival = registry.get(duel["card2" if side == 0 else "card1"])
+            if rival:
+                beaten.add(BASE_ROSTER[rival["hero_id"]]["faction"])
+    done = conn.execute("SELECT day, mission FROM missions WHERE card_id = ?", (me,)).fetchall()
+    per_day = {}
+    for row in done:
+        per_day.setdefault(row["day"], set()).add(row["mission"])
+    wanted = {m["id"] for m in MISSIONS}
+    return {
+        "wins": wins, "factions": len(beaten), "random": random_duels,
+        "days": sum(wanted <= missions for missions in per_day.values()),
+        "speciale": sum("speciale" in missions for missions in per_day.values()),
+        "cura": sum("cura" in missions for missions in per_day.values()),
+        "streak": gift_day(card) if card["last_gift_date"] == today_utc_str() else 0,
+        "level": card["level"], "today": per_day.get(today_utc_str(), set()),
+    }
+
+
+def load_honors(conn, card: dict) -> None:
+    card["tally"] = tally(conn, card)
+    card["badges"] = {r["badge"] for r in conn.execute("SELECT badge FROM badges WHERE card_id = ?", (card["card_id"],))}
+
+
+def frames_of(card: dict) -> list[str]:
+    return [f["id"] for f in FRAMES if card["tally"]["days"] >= f["goal"]]
+
+
+def record(conn, card: dict, *missions: str) -> dict:
+    """Segna le missioni appena compiute e assegna quello che ne deriva. Restituisce solo le novità."""
+    now, before, had = now_utc().isoformat(), frames_of(card), set(card["badges"])
+    fresh = [m for m in missions if conn.execute(
+        "INSERT OR IGNORE INTO missions (card_id, day, mission, done_at) VALUES (?, ?, ?, ?)",
+        (card["card_id"], today_utc_str(), m, now),
+    ).rowcount]
+    card["tally"] = tally(conn, card)
+    earned = [b for b in BADGES if b["id"] not in had and card["tally"][b["count"]] >= b["goal"]]
+    for badge in earned:
+        conn.execute(
+            "INSERT OR IGNORE INTO badges (card_id, badge, earned_at) VALUES (?, ?, ?)", (card["card_id"], badge["id"], now)
+        )
+        card["badges"].add(badge["id"])
+    new_frames = [f for f in FRAMES if f["id"] in frames_of(card) and f["id"] not in before]
+    # Il primo titolo si indossa da solo. La cornice nuova prende il posto della precedente, se era in uso.
+    if earned and not had:
+        card["title_id"] = earned[0]["id"]
+    if new_frames and card["frame_id"] == (before[-1] if before else ""):
+        card["frame_id"] = new_frames[-1]["id"]
+    if earned or new_frames:
+        save_style(conn, card)
+    return {
+        "missions": [{k: m[k] for k in ("id", "icon", "name")} for m in MISSIONS if m["id"] in fresh],
+        "all_missions": bool(fresh) and len(card["tally"]["today"]) == len(MISSIONS),
+        "badges": [{k: b[k] for k in ("id", "icon", "title")} for b in earned],
+        "frames": [{k: f[k] for k in ("id", "name")} for f in new_frames],
+    }
+
+
+def save_style(conn, card: dict) -> None:
+    conn.execute("UPDATE cards SET title_id = :title_id, frame_id = :frame_id WHERE card_id = :card_id", card)
+
+
+def style_of(card: dict) -> dict:
+    """Titolo e cornice in uso. Si mostrano solo se la carta li ha davvero."""
+    title = next((b["title"] for b in BADGES if b["id"] == card["title_id"] and b["id"] in card["badges"]), "")
+    return {"title": title, "frame": card["frame_id"] if card["frame_id"] in frames_of(card) else ""}
+
+
+def honors_view(card: dict) -> dict:
+    counts = card["tally"]
+    return {
+        **style_of(card),
+        "missions": [{**m, "done": m["id"] in counts["today"]} for m in MISSIONS],
+        "mission_days": counts["days"],
+        "badges": [
+            {
+                "id": b["id"], "icon": b["icon"], "title": b["title"], "how": b["how"], "goal": b["goal"],
+                "earned": b["id"] in card["badges"], "value": min(b["goal"], counts[b["count"]]),
+            }
+            for b in BADGES
+        ],
+        "frames": [{**f, "earned": f["id"] in frames_of(card)} for f in FRAMES],
+    }
+
+
 def clean_stat(value: str) -> str:
     stat = value.strip().lower()
     if stat not in STATS:
@@ -708,6 +862,8 @@ def new_card_record(entry: dict) -> dict:
         "last_gift_date": "",
         "gift_streak": 0,
         "needs_care": 0,
+        "title_id": "",
+        "frame_id": "",
     }
 
 
@@ -718,6 +874,7 @@ def fetch_card(conn, entry: dict) -> dict:
     card["hero_id"] = entry["hero_id"]  # l'eroe lo decide il registro, non il browser
     foods = conn.execute("SELECT food, qty FROM card_foods WHERE card_id = ?", (entry["card_id"],)).fetchall()
     card["foods"] = {f["food"]: f["qty"] for f in foods if f["food"] in FOOD_ENERGY}
+    load_honors(conn, card)
     return card
 
 
@@ -746,6 +903,7 @@ def card_view(card: dict, authenticated: bool) -> dict:
         "last_scan_at", "last_train_at", "key_tag", "verified_counter", "last_counter",
         "energy_at", "last_fed_at", "daily_duels", "last_care_date", "maintained_date",
         "temp_boost_stat", "temp_boost_duels", "daily_feeds", "last_gift_date", "gift_streak", "needs_care",
+        "title_id", "frame_id", "tally", "badges",
     }
     if not authenticated:
         hidden.add("updated_at")
@@ -753,6 +911,7 @@ def card_view(card: dict, authenticated: bool) -> dict:
     if authenticated:
         view["last_counter"] = card["verified_counter"]
     view.update(care_view(card))
+    view.update(honors_view(card))
     view["max_daily_trains"] = MAX_DAILY_TRAINS
     view["remaining_trains"] = max(0, MAX_DAILY_TRAINS - int(card["daily_trains"]))
     view["authenticated"] = authenticated
@@ -833,6 +992,11 @@ class SpendPointRequest(BaseModel):
 
 class FeedRequest(BaseModel):
     food: str
+
+
+class StyleRequest(BaseModel):
+    title: str | None = None
+    frame: str | None = None
 
 
 class DuelStart(BaseModel):
@@ -945,9 +1109,11 @@ def train_card(card_id: str, authorization: str | None = Header(default=None)):
             """,
             card,
         )
+        news = record(conn, card)
 
     return {
         "ok": True,
+        "news": news,
         "repeated": False,
         "xpGained": TRAIN_XP,
         "leveledUp": leveled_up,
@@ -1005,9 +1171,11 @@ def claim_gift(card_id: str, authorization: str | None = Header(default=None)):
         card["gift_streak"] = day
         card["last_gift_date"] = today_utc_str()
         save_care(conn, card)
+        news = record(conn, card)
 
     return {
         "ok": True,
+        "news": news,
         "gift": [{**food_info(card, food), "qty": qty} for food, qty in gift.items()],
         "card": card_view(card, authenticated=True),
     }
@@ -1037,8 +1205,9 @@ def feed_card(card_id: str, payload: FeedRequest, authorization: str | None = He
         card["daily_feeds"] += 1
         card["last_fed_at"] = now_utc().isoformat()
         save_care(conn, card)
+        news = record(conn, card, "cura")
 
-    return {"ok": True, "card": card_view(card, authenticated=True)}
+    return {"ok": True, "news": news, "card": card_view(card, authenticated=True)}
 
 
 @app.post("/api/cards/{card_id}/maintenance")
@@ -1061,7 +1230,30 @@ def maintain_card(card_id: str, authorization: str | None = Header(default=None)
         card["needs_care"] = 0
         card["maintained_date"] = today_utc_str()
         save_care(conn, card)
+        news = record(conn, card, "cura")
 
+    return {"ok": True, "news": news, "card": card_view(card, authenticated=True)}
+
+
+@app.post("/api/cards/{card_id}/style")
+def choose_style(card_id: str, payload: StyleRequest, authorization: str | None = Header(default=None)):
+    """Sceglie il titolo o la cornice tra quelli già guadagnati. Un testo vuoto li toglie."""
+    entry = require_registered(card_id)
+    session = read_session(authorization)
+    with get_conn(write=True) as conn:
+        card = open_card(conn, entry, session)
+        for field, wanted, known, owned in (
+            ("title_id", payload.title, [b["id"] for b in BADGES], card["badges"]),
+            ("frame_id", payload.frame, [f["id"] for f in FRAMES], frames_of(card)),
+        ):
+            if wanted is None:
+                continue
+            if wanted and wanted not in known:
+                raise HTTPException(status_code=400, detail="Scelta non valida")
+            if wanted and wanted not in owned:
+                raise HTTPException(status_code=409, detail="Non l'hai ancora sbloccato")
+            card[field] = wanted
+        save_style(conn, card)
     return {"ok": True, "card": card_view(card, authenticated=True)}
 
 
@@ -1076,6 +1268,7 @@ def duel_fighter(card: dict) -> dict:
     return {
         "hero": card["hero_id"], "name": base["name"], "level": card["level"], "mood": mood_of(card),
         **{name: card[name] for name in STATS}, "special_boosted": card[stat] >= needed,
+        **style_of(card),
     }
 
 
@@ -1117,7 +1310,7 @@ def duel_card(conn, card_id: str) -> dict | None:
     return fetch_card(conn, entry) if entry and entry["stato"] == "attiva" else None
 
 
-def pay_duel(conn, card_id: str, result: str, played: bool) -> dict:
+def pay_duel(conn, card_id: str, result: str, played: bool, moves: list[str]) -> dict:
     """Premi e conseguenze di una sfida finita. Si chiama una volta sola, nella transazione che la chiude."""
     reward = {"xp": 0, "leveled_up": False, "food": None, "needs_care": False, "limited": False}
     card = duel_card(conn, card_id)
@@ -1137,6 +1330,9 @@ def pay_duel(conn, card_id: str, result: str, played: bool) -> dict:
         card["needs_care"] = 1
         reward["needs_care"] = True
     save_care(conn, card)
+    # Contano le mosse fatte davvero: entrare e uscire non completa nessuna missione.
+    done = (["sfida"] if moves else []) + (["speciale"] if "speciale" in moves else [])
+    reward["news"] = record(conn, card, *done)
     return reward
 
 
@@ -1144,9 +1340,11 @@ def finish_duel(conn, duel: dict, winner: int, reason: str) -> None:
     """winner: 1 o 2, 0 per il pareggio. Senza nemmeno un round giocato non ci sono premi."""
     duel.update(stato="finito", winner=winner, reason=reason)
     played = any(r["hits"] for r in duel["rounds"])
+    save_duel(conn, duel)  # prima dei premi: le medaglie contano le sfide già salvate
     for side in (1, 2):
+        moves = [r["moves"][side - 1] for r in duel["rounds"] if r["moves"][side - 1]]
         result = "tie" if winner == 0 else "win" if winner == side else "lose"
-        duel[f"reward{side}"] = pay_duel(conn, duel[f"card{side}"], result, played)
+        duel[f"reward{side}"] = pay_duel(conn, duel[f"card{side}"], result, played, moves)
 
 
 def close_round(conn, duel: dict, now: datetime) -> None:
@@ -1265,7 +1463,7 @@ def duel_view(duel: dict | None, card_id: str) -> dict:
             return None
         used = any(r["moves"][side - 1] == "speciale" for r in duel["rounds"])
         if side == foe:  # dell'altro si dice solo quello che la pagina mostra
-            data = {name: data[name] for name in ("hero", "name", "level", "mood")}
+            data = {name: data.get(name, "") for name in ("hero", "name", "level", "mood", "title", "frame")}
         return {**data, "hp": duel[f"hp{side}"], "special_used": used, "ready": bool(duel[f"move{side}"])}
 
     view = {
